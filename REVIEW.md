@@ -25,7 +25,13 @@ Choosing the sensor:
 - Add I2C error recovery: re-run `Wire.begin()` after N consecutive failures, so a glitch
   doesn't leave the stream silent for the rest of the session.
 
-### 1.3 Simulated data can pass as real patient data
+### 1.3 Simulated data can pass as real patient data – **[done: firmware 1.0.0 / page 1.3.0]**
+Implemented as proposed: a checksummed status line every second; a red frame and banner drawn
+into the video (cannot be switched off, so it is recorded); a red status pill; a `WARNING` line
+plus `simulated_data`/`data_source` in the CSV header; "Sensor sends" set from the reported unit.
+An automatic marker is added when the source changes during a session.
+
+Original finding:
 If the `simulate` firmware is flashed by mistake (or `SIMULATE` is undefined, which defaults
 to 1), the page shows **"connected"** with a plausible waveform. Nothing in the CSV or the video
 shows that the data is fake.
@@ -53,7 +59,19 @@ range. Show the zero offset in the overlay or CSV header.
 
 ## 2. Data integrity and loss
 
-### 2.1 Fragile line parsing
+### 2.1 Fragile line parsing – **[done: protocol 2]**
+Data lines are now `$<seq>,<ms>,<pa>*<CS>`. The page rejects bad checksums, counts missing
+samples from `seq` gaps, requires exactly 1–2 fields for legacy lines, and ignores the first
+0.5 s after connecting (partial and stale lines). Counts are shown under Sensor > Link and in
+the CSV header.
+
+Testing on the real board also showed why this matters: while no program was reading the port,
+the old firmware's writes slowed the loop to a few samples per minute. On reconnect it then sent
+the whole backlog as a burst of thousands of samples (about 4,600 after 46 s). The firmware now
+writes a line only if it fits completely in the TX buffer, and skips missed sample slots instead
+of bursting (see 3).
+
+Original finding:
 `Serial.setTxTimeoutMs(0)` (right choice for not stalling the sampler) means a full TX buffer
 can **truncate** a line, and the first line after connecting is often partial anyway. The parser
 splits on `,;` and whitespace and takes the first two numbers, so:
@@ -100,7 +118,8 @@ sidecar `session.json`, and give the CSV and the video the same base name.
 
 ## 3. Firmware details (`src/main.cpp`)
 
-- **Catch-up bursts:** after a stall, `nextUs += period` makes the loop take samples back-to-back
+- **[done]** Catch-up bursts and banner loss are fixed (see 2.1 and 1.3).
+- **Catch-up bursts (original):** after a stall, `nextUs += period` makes the loop take samples back-to-back
   until it has caught up. Better: if more than ~2 periods behind, set `nextUs = micros()` and
   report the skip in a `#` line.
 - **Banner is lost:** `# ready` is sent at boot, before the PC opens the port. The periodic

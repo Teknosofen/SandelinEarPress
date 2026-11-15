@@ -11,19 +11,40 @@
   page web/ear_pressure_recorder.html, which reads the stream with the Web
   Serial API, overlays it on the otoscope video and records/exports it.
 
-  WIRE FORMAT (one text line per sample, terminated by "\r\n" from println)
+  WIRE FORMAT, protocol 2 (text lines terminated by "\r\n")
   -----------
-      <milliseconds since boot>,<gauge pressure in Pa with 2 decimals>
+  Data line, one per sample:
 
-  e.g.  "123456,512.37"
+      $<seq>,<milliseconds since boot>,<gauge pressure in Pa, 2 decimals>*<CS>
 
+  e.g.  "$3901,39026,19.00*13"
+
+  Status line, once per second (and at boot):
+
+      # fw=<version> proto=2 mode=<simulate|sensor> unit=Pa rate=<Hz> sensor=<name>*<CS>
+
+  e.g.  "# fw=1.0.0 proto=2 mode=simulate unit=Pa rate=100 sensor=none*61"
+
+  * <seq> is a sample counter that increases by 1 for EVERY sample slot,
+    including slots where the sensor read failed (those are not sent). The
+    page detects missing samples from gaps in seq, and a device reset from seq
+    going backwards.
+  * <CS> is an NMEA-style checksum: the XOR of all characters between the
+    first character ('$' or '#') and the '*', written as two uppercase hex
+    digits. The page drops any line whose checksum does not match. This
+    catches truncated or merged lines (possible because writes never block,
+    see setup()).
   * The millisecond timestamp is taken when the sample is acquired, so the
     browser can reconstruct accurate sample timing even if USB delivers lines
     in bursts (the page estimates the device-to-PC clock offset from it).
+  * The status line tells the page the firmware version, whether the data is
+    SIMULATED or comes from the real sensor, and the unit. The page shows a
+    clear warning for simulated data and sets its input unit automatically.
+    It is repeated every second because the boot-time copy is normally sent
+    before the PC has opened the port.
   * 115200 baud is configured, but the baud rate is ignored by native USB CDC
     (data moves at USB full-speed regardless); it is harmless to keep.
-  * Lines starting with '#' are treated as comments/status by the page and are
-    not plotted. Use them for banners, diagnostics, etc.
+  * Other lines starting with '#' are treated as plain comments by the page.
 
   BUILD ENVIRONMENTS (selected in platformio.ini)
   ------------------
@@ -56,6 +77,25 @@
 // of time resolution. The period is derived from this in loop():
 // 1 000 000 us / 100 Hz = 10 000 us between samples.
 #define SAMPLE_HZ 100          // 50-100 Hz is plenty for equalization maneuvers
+
+// Firmware version, reported in every status line (and so in the page's CSV
+// header). Bump it whenever the firmware behaviour changes.
+#define FW_VERSION "1.0.0"
+
+// Name of the pressure sensor, reported in the status line. Set it to the
+// real part number (no spaces) when readPressurePa() is implemented.
+#define SENSOR_NAME "none"
+
+// How often the status line is sent, in ms.
+#define STATUS_INTERVAL_MS 1000
+
+// Mode text for the status line, derived from the build environment, so a
+// simulated build can never claim to be a real sensor.
+#if SIMULATE
+#define MODE_NAME "simulate"
+#else
+#define MODE_NAME "sensor"
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Sensor-specific part. Return pressure in PASCAL (gauge, relative to  */
@@ -163,6 +203,51 @@ float simulatedPa(float t) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Line framing (protocol 2)                                            */
+/* ------------------------------------------------------------------ */
+
+// XOR of all characters in the zero-terminated string s (NMEA-style checksum).
+static uint8_t xorChecksum(const char *s) {
+  uint8_t c = 0;
+  while (*s) c ^= (uint8_t)*s++;
+  return c;
+}
+
+// Send one framed line: <prefix><body>*<CS>\r\n, where CS = XOR of body.
+// The whole line is built in a buffer first and written with ONE call, so
+// it is never split into several USB writes by this code. (With
+// non-blocking writes a line can still be cut off if the TX buffer is full;
+// the checksum lets the page detect that.)
+//   prefix : '$' for data lines, '#' for status lines
+//   body   : everything between the prefix and the '*'
+//
+// The line is only written if it fits COMPLETELY in the USB TX buffer
+// (availableForWrite). Otherwise it is dropped as a whole. This matters
+// because, measured on the XIAO ESP32C3 (core 2.0.x), writing while no
+// program on the PC is reading slowed the loop down to a few samples per
+// minute despite setTxTimeoutMs(0). Checking first keeps the loop on time
+// and also guarantees that a line is never cut in half. A dropped data line
+// shows up on the PC as a gap in <seq>.
+// Returns true if the line was written.
+static bool sendFramed(char prefix, const char *body) {
+  char line[128];
+  int n = snprintf(line, sizeof line, "%c%s*%02X\r\n", prefix, body, xorChecksum(body));
+  if (n <= 0 || n >= (int)sizeof line) return false;     // formatting error / too long
+  if (Serial.availableForWrite() < n) return false;      // would not fit: drop the whole line
+  Serial.write((const uint8_t *)line, n);
+  return true;
+}
+
+// Send the status line (see WIRE FORMAT above). The body starts with a
+// space so the line reads "# fw=...". The space is part of the checksum.
+static void sendStatus() {
+  char body[100];
+  snprintf(body, sizeof body, " fw=%s proto=2 mode=%s unit=Pa rate=%d sensor=%s",
+           FW_VERSION, MODE_NAME, SAMPLE_HZ, SENSOR_NAME);
+  sendFramed('#', body);
+}
+
+/* ------------------------------------------------------------------ */
 /* Arduino entry points                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -183,6 +268,9 @@ void setup() {
   // received" but does not try to plot it. It is usually missed because the
   // PC has not opened the port yet when it is sent.
   Serial.println("# SandelinsEarPressure ready");
+  // First status line. Usually missed for the same reason; loop() repeats
+  // it every STATUS_INTERVAL_MS.
+  sendStatus();
 }
 
 // Called repeatedly by the Arduino core. Implements a fixed-rate sampler
@@ -191,14 +279,33 @@ void loop() {
   // Time (in micros()) at which the next sample is due. "static" keeps the
   // value between calls; it is initialised once, on the first call.
   static uint32_t nextUs = micros();
+  const uint32_t periodUs = 1000000UL / SAMPLE_HZ;  // 10 000 us at 100 Hz
+  // Sample counter. Incremented for every sample slot (taken or not), so any
+  // slot that does not produce a line - failed read, dropped line, or a slot
+  // skipped because the loop was late - leaves a gap in the sequence that
+  // the page counts as a missing sample.
+  static uint32_t seq = 0;
+
+  uint32_t nowUs = micros();
   // The signed difference handles micros() wrapping around every ~71.6 min:
   // (int32_t)(a - b) < 0 means "a is before b" even across the wrap.
-  if ((int32_t)(micros() - nextUs) < 0) return;      // not time for the next sample yet
+  if ((int32_t)(nowUs - nextUs) < 0) return;         // not time for the next sample yet
+
+  // If the loop fell behind by two or more whole periods (e.g. a slow I2C
+  // read), skip the missed slots instead of taking them back-to-back. A
+  // burst of samples taken within microseconds of each other would carry no
+  // information and would make the stream rate jump. The skipped slots
+  // still advance seq, so the PC sees them as missing.
+  uint32_t late = (nowUs - nextUs) / periodUs;
+  if (late >= 2) {
+    seq += late;
+    nextUs += late * periodUs;
+  }
   // Schedule the next sample relative to the previous deadline rather than
-  // "now", so timing errors do not accumulate (no long-term rate drift).
-  // If the loop ever falls far behind (e.g. a slow I2C read), samples are
-  // then taken back-to-back until the schedule has caught up.
-  nextUs += 1000000UL / SAMPLE_HZ;
+  // "now", so small timing errors do not accumulate (no long-term rate drift).
+  nextUs += periodUs;
+
+  uint32_t thisSeq = seq++;
 
   // Acquisition timestamp sent with the sample (ms since boot; wraps after
   // ~49.7 days, which is irrelevant for this use).
@@ -209,11 +316,24 @@ void loop() {
 #else
   float pa = readPressurePa(ok);
 #endif
+
+  // Periodic status line, sent between samples so it does not disturb the
+  // sample timing. Checked before the "failed read" exit so that it is also
+  // sent when the sensor is not responding (the page can then still see the
+  // firmware version and mode).
+  static uint32_t lastStatusMs = 0;
+  if (ms - lastStatusMs >= STATUS_INTERVAL_MS) {
+    lastStatusMs = ms;
+    sendStatus();
+  }
+
   if (!ok) return;                                   // skip failed reads instead of sending zeros
 
-  // Emit "<ms>,<pa>\r\n" with two decimals (0.01 Pa resolution is far finer
-  // than any realistic sensor noise, but keeps the format fixed).
-  Serial.print(ms);
-  Serial.print(',');
-  Serial.println(pa, 2);
+  // Emit "$<seq>,<ms>,<pa>*<CS>" with two decimals for the pressure (0.01 Pa
+  // resolution is far finer than any realistic sensor noise, but keeps the
+  // format fixed). The ESP32 Arduino core's snprintf supports %f.
+  char body[48];
+  snprintf(body, sizeof body, "%lu,%lu,%.2f",
+           (unsigned long)thisSeq, (unsigned long)ms, (double)pa);
+  sendFramed('$', body);
 }

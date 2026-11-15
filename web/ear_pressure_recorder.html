@@ -6,13 +6,23 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ear equalization</title>
 <!--
-  Ear equalization (v1.2.0) - by Teknosofen
+  Ear equalization (v1.3.0) - by Teknosofen
   -----------------------------------------
   Single file, no dependencies. Open in Chrome or Edge (desktop).
 
-  Sensor input : Web Serial. One sample per line from the ESP32:
-                   <milliseconds>,<pressure>        e.g.  123456,512.37
-                 or just <pressure>. Lines starting with # and non-numeric lines are ignored.
+  Sensor input : Web Serial. Protocol 2 (current firmware, see src/main.cpp):
+                   $<seq>,<milliseconds>,<pressure>*<CS>      e.g.  $3901,39026,19.00*13
+                   # fw=1.0.0 proto=2 mode=simulate unit=Pa rate=100 sensor=none*61   (status, every second)
+                 CS = XOR of the characters between the first character and '*', 2 hex digits.
+                 Lines with a wrong checksum are dropped and counted; gaps in <seq> are counted
+                 as missing samples. Data are only accepted after the first status line, so the
+                 unit and the SIMULATED/sensor mode are always known.
+                 Legacy (older firmware or other devices), still accepted:
+                   <milliseconds>,<pressure>   or just   <pressure>
+                 Other lines starting with # are ignored.
+  Simulated data: whenever the session contains simulated data (from the firmware's simulate
+                 build or the page's own simulator), a red warning is drawn INTO the video (so it
+                 is recorded), the sensor pill turns red and the CSV header says so.
   Camera       : any UVC camera (getUserMedia), e.g. Welch Allyn Digital MacroView.
   Output       : the canvas (video + pressure trace + reading) is what you see AND what is recorded.
                  Raw numbers are exported separately as CSV.
@@ -80,6 +90,8 @@
   .pill i{width:9px;height:9px;border-radius:50%;background:var(--off)}
   /* JS sets class "ok" / "warn" / "off" on the pill to change the dot colour */
   .pill.ok i{background:var(--ok)} .pill.warn i{background:var(--warn)}
+  /* "sim": data are SIMULATED - red dot, red border and red text, impossible to miss */
+  .pill.sim{border-color:var(--rec);color:var(--rec);font-weight:600} .pill.sim i{background:var(--rec)}
   .pill b{font-weight:600}
 
   /* ---------- main two-column layout: video+readouts | settings side panel ---------- */
@@ -260,6 +272,11 @@
       <div class="check"><input type="checkbox" id="simOn"><label for="simOn">Simulated sensor (no hardware)</label></div>
       <!-- Raw text of the last received line - useful for debugging the firmware output. -->
       <p class="hint">Last line received: <code id="lastLine">—</code></p>
+      <!-- Firmware identity from the status line, e.g. "fw 1.0.0 · simulate · sensor none · 100 Hz". -->
+      <p class="hint">Device: <code id="devInfo">—</code></p>
+      <!-- Link quality for the whole session: valid samples, rejected lines (bad checksum/format)
+           and samples missing according to the sequence numbers. -->
+      <p class="hint">Link: <code id="linkStats">—</code></p>
     </section>
 
     <!-- ---- Camera (otoscope) ---- -->
@@ -326,7 +343,7 @@
         <select id="csvFmt"><option value="intl">Comma separator, decimal point</option><option value="se">Semicolon separator, decimal comma (Swedish Excel)</option></select></div>
       <p class="hint">The file starts with a few <code>#</code> lines describing the session (start time, units, zero offset, …).</p>
       <p class="hint">Columns: time_s, device_ms, raw_Pa, pressure_Pa, pressure in the chosen unit, recording_time_s, marker.</p>
-      <p class="hint">Expected sensor lines: <code>milliseconds,pressure</code></p>
+      <p class="hint">Expected sensor lines: <code>$seq,ms,pressure*CS</code> (legacy <code>ms,pressure</code> also accepted)</p>
     </section>
   </aside>
 </main>
@@ -349,7 +366,7 @@
     <dt>Video recording</dt><dd id="verRec"></dd>
     <dt>Browser</dt><dd id="verUA"></dd>
   </dl>
-  <p class="hint">Sensor lines expected: <code>milliseconds,pressure</code>. All data stays in this browser; nothing is uploaded.</p>
+  <p class="hint">Sensor lines expected: <code>$seq,ms,pressure*CS</code> (legacy <code>ms,pressure</code>). All data stays in this browser; nothing is uploaded.</p>
   <div class="actions"><button class="primary" id="btnVerClose">Close</button></div>
 </dialog>
 
@@ -381,7 +398,7 @@ const UNITS = {            // factor = Pa per unit, dec = display decimals
   mmHg:{f:133.322,dec:1}, cmH2O:{f:98.0665,dec:1}, mmH2O:{f:9.80665,dec:0}, psi:{f:6894.757,dec:3}
 };
 // Version shown in the footer and the Version dialog. Bump on functional changes.
-const VERSION = '1.2.0', RELEASED = '2026-11-15';
+const VERSION = '1.3.0', RELEASED = '2026-11-15';
 // Shorthand for document.getElementById.
 const $ = id => document.getElementById(id);
 // Monotonic high-resolution clock in SECONDS. This is the single time base for
@@ -428,6 +445,28 @@ const S = {
   // Link statistics: time of last received line, its text, and the
   // samples-per-second counter shown in the sensor pill.
   lastRx:0, lastLine:'', rateCount:0, rateT:now(), rate:0,
+  // Protocol 2 / data-source tracking:
+  //   dev      : last status line from the firmware, parsed into an object
+  //              ({fw, proto, mode, unit, rate, sensor}), or null
+  //   statusOk : a valid status line has arrived in the CURRENT stream; until
+  //              then protocol-2 data lines are held back (dropped, not counted
+  //              as errors) so unit and mode are known before data are stored
+  //   framed   : the current stream uses protocol 2; legacy-looking lines are
+  //              then treated as corrupted fragments and rejected
+  //   seqLast  : seq of the last accepted data line in this stream, or null
+  //   settleUntil: PC time until which all received lines are ignored after
+  //              opening the port. The first ~0.5 s can contain a partial
+  //              line and STALE lines that sat in the device's USB buffer
+  //              while nobody was reading; storing those would put old
+  //              values at the current time and count false sequence gaps.
+  //   source   : where the CURRENT data come from: 'sensor',
+  //              'simulated (firmware)', 'simulated (page)',
+  //              'unknown (legacy firmware)', or null when nothing is streaming
+  //   sources  : every source that contributed data to this session (Set)
+  //   good, bad, lost : session counters - accepted samples, rejected lines,
+  //              samples missing according to seq gaps
+  dev:null, statusOk:false, framed:false, seqLast:null, settleUntil:0,
+  source:null, sources:new Set(), good:0, bad:0, lost:0,
   // Camera: MediaStream, camera name, and "WxH" text for the pill.
   stream:null, camLabel:'', camInfo:'',
   // Video recording: MediaRecorder, collected data chunks, recording flag,
@@ -436,7 +475,8 @@ const S = {
   // dirty     : there is data not yet saved as CSV (triggers the leave-page warning)
   // openedAt  : PC time the serial port was opened
   // sinceOpen : number of samples received since then
-  // warned    : "no numeric lines" warning already shown for this connection
+  // warned    : a connection warning ("no valid data" or "unknown unit") was
+  //             already shown for this connection; prevents repeating it
   dirty:false, openedAt:0, sinceOpen:0, warned:false
 };
 // Snapshot of the settings panel as plain values, rebuilt by readCfg() on every change.
@@ -528,10 +568,27 @@ function avgAtIdx(i, ms){
 // Forgets the old device-clock mapping (the new source has its own clock)
 // and, if enabled, starts the 1-second auto-zero accumulator. idx0 is the
 // index of the first sample that belongs to the new stream.
+// Also resets the per-stream protocol state: the new stream must send a
+// status line again before its data are accepted, and its source is unknown
+// until then.
 function beginStream(){
   S.devOffset = Infinity; S.lastDevS = -Infinity; S.lastArr = null;
   S.az = CFG.autoZero ? {start:null, sum:0, n:0, idx0:S.tPc.length} : null;
+  S.statusOk = false; S.framed = false; S.seqLast = null; S.source = null;
 }
+// Record which source the current data come from. The first time a source
+// contributes to the session it is added to S.sources (reported in the CSV
+// header). When the source CHANGES in the middle of a session that already
+// has data, an automatic marker is added, so the switch is visible in the
+// charts and the CSV.
+function setSource(src){
+  if(S.source === src) return;
+  S.source = src;
+  S.sources.add(src);
+  if(S.tPc.length) S.markers.push({t:now(), label:'Source: ' + src});
+}
+// True if any data in this session are simulated (firmware or page simulator).
+function sessionHasSim(){ for(const s of S.sources) if(s.startsWith('simulated')) return true; return false; }
 // Store one incoming sample.
 //   devMs : device timestamp in ms, or null if the line had only a value
 //   val   : pressure in the unit selected under "Sensor sends"
@@ -597,19 +654,110 @@ function addSample(devMs, val){
   S.rateCount++;
   if(arr - S.rateT >= 1){ S.rate = S.rateCount / (arr - S.rateT); S.rateCount = 0; S.rateT = arr; }
 }
-// Parse one text line from the sensor.
-//   "# ..."            -> comment/status, ignored (but shown as "last line")
-//   "<ms>,<value>"     -> sample with device timestamp
-//   "<value>"          -> sample timestamped on arrival
-// Fields may be separated by comma, semicolon or whitespace. A line with any
-// non-numeric field is dropped. If there are more than 2 fields, only the
-// first two are used.
+// Verify an NMEA-style checksum. The line must end in "*XX" (two hex digits)
+// and XX must equal the XOR of all characters between the first character
+// ('$' or '#') and the '*'. Returns that body text, or null if the line is
+// not framed this way or the checksum does not match.
+function checkFrame(line){
+  const star = line.length - 3;
+  if(star < 1 || line[star] !== '*' || !/^[0-9A-Fa-f]{2}$/.test(line.slice(star + 1))) return null;
+  let x = 0;
+  for(let i = 1; i < star; i++) x ^= line.charCodeAt(i);
+  return x === parseInt(line.slice(star + 1), 16) ? line.slice(1, star) : null;
+}
+// Classify and parse one received line WITHOUT touching any state, which
+// makes it easy to test. Returns one of:
+//   {kind:'data',    seq, ms, val}  protocol-2 data line "$seq,ms,value*CS"
+//   {kind:'status',  st}            protocol-2 status "# key=value ...*CS",
+//                                   st = {fw, proto, mode, unit, ...}
+//   {kind:'legacy',  ms, val}       "ms,value" (ms = null for a bare "value")
+//   {kind:'comment'}                any other line starting with '#'
+//   {kind:'bad'}                    corrupted, truncated or unrecognised
+// Legacy lines must have EXACTLY one or two numeric fields; a merged pair of
+// truncated lines ("123456,5123466,512.37") has three and is rejected, as
+// is a decimal-comma line ("123456,512,37").
+function parseLine(line){
+  if(line[0] === '$'){
+    const body = checkFrame(line);
+    if(body == null) return {kind:'bad'};
+    const p = body.split(',');
+    if(p.length !== 3) return {kind:'bad'};
+    const [seq, ms, val] = p.map(Number);
+    if(!Number.isInteger(seq) || seq < 0 || !isFinite(ms) || !isFinite(val)) return {kind:'bad'};
+    return {kind:'data', seq, ms, val};
+  }
+  if(line[0] === '#'){
+    // Only lines that look like a status line ("# fw=...") must carry a
+    // valid checksum; other '#' lines are free-text comments.
+    if(!/^#\s*fw=/.test(line)) return {kind:'comment'};
+    const body = checkFrame(line);
+    if(body == null) return {kind:'bad'};
+    const st = {};
+    for(const kv of body.trim().split(/\s+/)){ const k = kv.indexOf('='); if(k > 0) st[kv.slice(0, k)] = kv.slice(k + 1); }
+    return {kind:'status', st};
+  }
+  const p = line.split(/[\s,;]+/).filter(Boolean);
+  if(p.length < 1 || p.length > 2) return {kind:'bad'};
+  const n = p.map(Number);
+  if(n.some(x => !isFinite(x))) return {kind:'bad'};
+  return p.length === 2 ? {kind:'legacy', ms:n[0], val:n[1]} : {kind:'legacy', ms:null, val:n[0]};
+}
+// Act on a valid status line:
+//  * remember it (shown under Sensor > Device and in the CSV header),
+//  * set "Sensor sends" to the reported unit, so the unit cannot be wrong,
+//  * set the data source from the reported mode ('simulate' -> simulated),
+//  * allow data lines of this stream to be stored from now on.
+// A status line with a unit the page does not know is counted as bad and
+// data stay blocked, because the values could not be converted correctly.
+function applyStatus(st){
+  if(st.unit && !UNITS[st.unit]){
+    S.bad++;
+    if(!S.warned){ S.warned = true; msg('The firmware reports unit "' + st.unit + '", which this page does not know. Data are ignored.', 'err'); }
+    return;
+  }
+  S.dev = st;
+  if(st.unit && $('inUnit').value !== st.unit){
+    $('inUnit').value = st.unit; readCfg(); saveSettings();
+    msg('"Sensor sends" set to ' + st.unit + ' (reported by the firmware).', 'ok');
+  }
+  setSource(st.mode === 'simulate' ? 'simulated (firmware)' : st.mode === 'sensor' ? 'sensor' : 'unknown (mode=' + st.mode + ')');
+  S.statusOk = true; S.framed = true;
+}
+// Track the protocol-2 sequence number of an accepted data line.
+// A forward jump of more than 1 means samples are missing (lost lines, or
+// failed sensor reads, which the firmware also skips). A backwards jump means
+// the device restarted (its counter began again at 0) - not a loss.
+function trackSeq(seq){
+  if(S.seqLast != null && seq > S.seqLast + 1) S.lost += seq - S.seqLast - 1;
+  S.seqLast = seq;
+}
+// Handle one text line from the sensor (called by readLoop for every line).
+//  * Lines arriving during the first 0.5 s after opening the port are
+//    ignored (S.settleUntil): a partial first line and stale lines from the
+//    device's buffer arrive in that window.
+//  * Status lines configure the stream (applyStatus).
+//  * Protocol-2 data lines are stored only after a status line has arrived
+//    in this stream; before that they are silently skipped (at most ~1 s).
+//  * Legacy lines are accepted only if the stream has NOT used protocol 2;
+//    in a protocol-2 stream an unframed line can only be a fragment.
+//  * Everything rejected is counted in S.bad (shown under Sensor > Link and
+//    in the CSV header).
 function handleLine(line){
   S.lastLine = line; S.lastRx = now();
-  if(line[0] === '#') return;
-  const p = line.split(/[\s,;]+/).filter(Boolean).map(Number);
-  if(!p.length || p.some(x => !isFinite(x))) return;
-  if(p.length >= 2) addSample(p[0], p[1]); else addSample(null, p[0]);
+  if(S.lastRx < S.settleUntil) return;                            // still settling after connect
+  const r = parseLine(line);
+  switch(r.kind){
+    case 'comment': return;
+    case 'bad': S.bad++; return;
+    case 'status': applyStatus(r.st); return;
+    case 'data':
+      if(!S.statusOk) return;                                      // wait for the first status line
+      trackSeq(r.seq); S.good++; addSample(r.ms, r.val); return;
+    case 'legacy':
+      if(S.framed){ S.bad++; return; }                             // fragment in a protocol-2 stream
+      if(!S.source) setSource('unknown (legacy firmware)');
+      S.good++; addSample(r.ms, r.val); return;
+  }
 }
 // Manual zero ("Zero now" / Z key): new zero offset = mean raw pressure over
 // the last 0.5 s. Applies to FUTURE samples only (already stored samples
@@ -662,13 +810,15 @@ function simTick(){
   }
   S.lastRx = now(); S.lastLine = 'simulated';
 }
-// Start the simulator (refused while a real sensor is connected).
+// Start the simulator (refused while a real sensor is connected). The data
+// source is marked as simulated, which triggers the red warnings.
 function startSim(){
   if(S.serialOpen){ $('simOn').checked = false; msg('Disconnect the sensor first.', 'err'); return; }
-  beginStream(); S.sim = {start:now(), t:0}; S.simTimer = setInterval(simTick, 20);
+  beginStream(); setSource('simulated (page)'); S.sim = {start:now(), t:0}; S.simTimer = setInterval(simTick, 20);
 }
-// Stop the simulator.
-function stopSim(){ clearInterval(S.simTimer); S.sim = null; S.simTimer = null; }
+// Stop the simulator. Nothing is streaming any more, so the current source is
+// cleared (the session keeps its record of having contained simulated data).
+function stopSim(){ clearInterval(S.simTimer); S.sim = null; S.simTimer = null; S.source = null; }
 
 /* ---------- serial ---------- */
 // "Connect sensor" / "Disconnect sensor" button handler.
@@ -684,6 +834,7 @@ async function toggleSerial(){
     await port.open({baudRate: +$('baud').value});
     S.port = port; S.wantClose = false; S.serialOpen = true; S.lastLine = '';
     S.openedAt = now(); S.sinceOpen = 0; S.warned = false;
+    S.settleUntil = now() + 0.5;                           // ignore partial/stale lines at the start
     beginStream();
     // Deliberately not awaited: the loop runs until disconnect. The promise
     // is kept so disconnectSerial() can wait for the loop to finish.
@@ -722,7 +873,7 @@ async function readLoop(port){
     }catch(e){ /* framing / overrun / unplugged: loop re-checks port.readable */ }
     finally{ reader.releaseLock(); }
   }
-  S.serialOpen = false;
+  S.serialOpen = false; S.source = null;                   // nothing is streaming any more
   if(!S.wantClose) msg('Sensor connection lost.', 'err');
 }
 // Orderly shutdown: flag the loop to stop, cancel the pending read (which
@@ -734,7 +885,7 @@ async function disconnectSerial(){
   try{ if(S.reader) await S.reader.cancel(); }catch(e){}
   try{ await S.loopDone; }catch(e){}
   try{ if(S.port) await S.port.close(); }catch(e){}
-  S.port = null; S.serialOpen = false; S.reader = null;
+  S.port = null; S.serialOpen = false; S.reader = null; S.source = null;
   msg('Sensor disconnected.');
 }
 
@@ -1060,6 +1211,23 @@ function drawOverlay(c, w, h, tDraw){
     plotTrace(c, R, t0, t1, yr, {u, fs:15*u, radius:8*u, grid:'rgba(255,255,255,.16)', zero:'rgba(255,255,255,.55)',
       text:'rgba(255,255,255,.8)', line:'#ffd23f', casing:'rgba(0,0,0,.55)', lw:2.6, marker:'#7fe3ff', dot:true});
   }
+  // SIMULATED-DATA WARNING. Drawn last, independent of the overlay options,
+  // so it cannot be switched off and is always part of snapshots and
+  // recordings. Two levels:
+  //   * simulated data streaming NOW: red frame around the whole image plus
+  //     a solid red banner "SIMULATED DATA - not a patient measurement";
+  //   * simulated data earlier in this session (until "Clear data"): banner
+  //     "Session contains SIMULATED data", without the frame.
+  const simNow = S.source != null && S.source.startsWith('simulated');
+  if(simNow || sessionHasSim()){
+    if(simNow){ c.strokeStyle = '#e0261b'; c.lineWidth = 8*u; c.strokeRect(4*u, 4*u, w - 8*u, h - 8*u); }
+    const txt = simNow ? 'SIMULATED DATA — not a patient measurement' : 'Session contains SIMULATED data';
+    c.font = '700 ' + (26*u) + 'px ' + FONT; c.textAlign = 'center'; c.textBaseline = 'middle';
+    const tw = c.measureText(txt).width, bw = tw + 36*u, bh = 44*u, y = m + 124*u;   // just below the reading box
+    c.fillStyle = simNow ? '#e0261b' : 'rgba(224,38,27,.75)'; rr(c, (w - bw) / 2, y, bw, bh, 6*u); c.fill();
+    c.fillStyle = '#fff'; c.fillText(txt, w / 2, y + bh / 2);
+    c.textAlign = 'left';                                          // restore the default used elsewhere
+  }
 }
 // Background shown on the stage when no camera is running: a dark radial
 // gradient with a hint text.
@@ -1218,8 +1386,19 @@ function buildCSV(){
     ['video_delay_ms', Math.round(CFG.delayS * 1000)],
     ['label', q(CFG.label)],
     ['markers', S.markers.length],
-    ['recordings', S.recs.length]
+    ['recordings', S.recs.length],
+    // Data provenance (protocol 2). data_source lists every source that
+    // contributed to this session, e.g. "sensor" or "simulated (firmware)".
+    ['simulated_data', sessionHasSim() ? 'YES' : 'no'],
+    ['data_source', q([...S.sources].join(' + ') || 'none')],
+    ['firmware', S.dev ? (S.dev.fw || '') : ''],                        // last connected device
+    ['sensor', S.dev ? (S.dev.sensor || '') : ''],
+    ['protocol', S.dev ? (S.dev.proto || '') : 'legacy/none'],
+    ['rejected_lines', S.bad],                                        // bad checksum / format
+    ['missing_samples', S.lost]                                       // from sequence-number gaps
   ];
+  // A simulated session gets an unmistakable first line.
+  if(sessionHasSim()) meta.unshift(['WARNING', 'SIMULATED DATA - not a patient measurement']);
   const lines = meta.map(([k, v]) => '# ' + k + sep + v);
   // ---- Column header ----
   lines.push(['time_s','device_ms','raw_Pa','pressure_Pa','pressure_' + unit,'recording_time_s','marker'].join(sep));
@@ -1251,6 +1430,9 @@ function clearData(){
   if(S.dirty && !confirm('Clear all recorded data? Save the CSV first if you need it.')) return;
   S.tPc = []; S.tDev = []; S.raw = []; S.corr = []; S.markers = []; S.recs = [];
   S.sessionStart = null; S.peak = -Infinity; S.min = Infinity; S.dirty = false; YR.init = YR2.init = false;
+  // New session: link counters start again, and the source list only keeps
+  // the source that is streaming right now (if any).
+  S.good = S.bad = S.lost = 0; S.sources = new Set(S.source ? [S.source] : []);
   msg('Data cleared.');
 }
 
@@ -1263,14 +1445,26 @@ function setPill(id, txtId, cls, txt){ $(id).className = 'pill ' + cls; $(txtId)
 function refreshUI(){
   const dec = UNITS[CFG.dispUnit].dec, f = 1 / UNITS[CFG.dispUnit].f, n = S.tPc.length;
   // sensor pill
-  // "no data" if the port is open but nothing arrived for 1.5 s.
-  const age = now() - S.lastRx;
-  if(S.sim) setPill('pillSensor','pillSensorTxt','warn','simulated · ' + Math.round(S.rate) + ' Hz');
-  else if(S.serialOpen) age < 1.5 ? setPill('pillSensor','pillSensorTxt','ok','connected · ' + Math.round(S.rate) + ' Hz')
-                                   : setPill('pillSensor','pillSensorTxt','warn','connected · no data');
+  // Priority: simulated (red "sim" style) > no data for 1.5 s > waiting for
+  // the first status line > normal. When lines were lost, the share of
+  // missing samples is appended, e.g. "· 0.4 % lost".
+  const age = now() - S.lastRx, hz = Math.round(S.rate) + ' Hz';
+  const lossTxt = S.lost ? ' · ' + (100 * S.lost / (S.good + S.lost)).toFixed(1) + ' % lost' : '';
+  if(S.sim) setPill('pillSensor','pillSensorTxt','sim','SIMULATED (page) · ' + hz);
+  else if(S.serialOpen){
+    if(age >= 1.5) setPill('pillSensor','pillSensorTxt','warn','connected · no data');
+    else if(!S.source) setPill('pillSensor','pillSensorTxt','warn','connected · waiting for status');
+    else if(S.source.startsWith('simulated')) setPill('pillSensor','pillSensorTxt','sim','SIMULATED (firmware) · ' + hz + lossTxt);
+    else if(S.source === 'sensor') setPill('pillSensor','pillSensorTxt','ok','connected · ' + hz + lossTxt);
+    else setPill('pillSensor','pillSensorTxt','warn','connected · ' + S.source + ' · ' + hz);
+  }
   else setPill('pillSensor','pillSensorTxt','off','not connected');
   $('btnSerial').textContent = S.serialOpen ? 'Disconnect sensor' : 'Connect sensor';
   $('lastLine').textContent = S.lastLine || '—';
+  // Device identity (from the last status line) and session link statistics.
+  $('devInfo').textContent = S.dev ? 'fw ' + (S.dev.fw || '?') + ' · ' + (S.dev.mode || '?') + ' · sensor ' + (S.dev.sensor || '?') + ' · ' + (S.dev.rate || '?') + ' Hz'
+                                   : (S.source === 'unknown (legacy firmware)' ? 'legacy firmware (no status line)' : '—');
+  $('linkStats').textContent = (S.good || S.bad || S.lost) ? S.good.toLocaleString() + ' ok · ' + S.bad + ' rejected · ' + S.lost + ' missing' : '—';
   $('baud').disabled = S.serialOpen;                        // baud can only be changed before opening
   // camera pill
   // The camera label often ends with a USB id like "(1234:abcd)"; strip it.
@@ -1285,7 +1479,7 @@ function refreshUI(){
   $('zeroTxt').textContent = S.zeroPa.toFixed(1) + ' Pa';
   $('btnCsv').disabled = n === 0;
   $('btnClear').disabled = n === 0 || S.recording;
-  $('sessInfo').textContent = n ? n.toLocaleString() + ' samples · ' + fmtTime(S.tPc[n-1] - S.sessionStart) + ' · ' + S.markers.length + ' markers' : 'no data yet';
+  $('sessInfo').textContent = n ? n.toLocaleString() + ' samples · ' + fmtTime(S.tPc[n-1] - S.sessionStart) + ' · ' + S.markers.length + ' markers' + (sessionHasSim() ? ' · contains SIMULATED data' : '') : 'no data yet';
   // recording button
   const b = $('btnRec');
   b.textContent = S.recording ? 'Stop recording' : 'Start recording'; b.classList.toggle('on', S.recording);
@@ -1293,7 +1487,7 @@ function refreshUI(){
   // One-time hint if the port has been open for 3 s without a single valid sample.
   if(S.serialOpen && S.sinceOpen === 0 && now() - S.openedAt > 3 && !S.warned){
     S.warned = true;
-    msg('Connected, but no numeric lines have arrived. Check the baud rate and that the firmware prints "ms,pressure".', 'err');
+    msg('Connected, but no valid data have arrived. Check the baud rate and that the firmware sends "$seq,ms,pressure*CS" lines and a "# fw=..." status line (or legacy "ms,pressure").', 'err');
   }
 }
 
