@@ -1,0 +1,1393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Make the layout follow the device width (the page also has a narrow-screen layout below 1000 px). -->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ear equalization</title>
+<!--
+  Ear equalization (v1.2.0) - by Teknosofen
+  -----------------------------------------
+  Single file, no dependencies. Open in Chrome or Edge (desktop).
+
+  Sensor input : Web Serial. One sample per line from the ESP32:
+                   <milliseconds>,<pressure>        e.g.  123456,512.37
+                 or just <pressure>. Lines starting with # and non-numeric lines are ignored.
+  Camera       : any UVC camera (getUserMedia), e.g. Welch Allyn Digital MacroView.
+  Output       : the canvas (video + pressure trace + reading) is what you see AND what is recorded.
+                 Raw numbers are exported separately as CSV.
+
+  ARCHITECTURE OVERVIEW
+  ---------------------
+  * Data path:
+      ESP32 (USB serial) => readLoop() => handleLine() => addSample()
+      addSample() timestamps each sample on the PC clock, converts it to Pa,
+      applies zero offset and scale factor, and appends it to the sample arrays in S.
+  * Video path:
+      UVC camera (getUserMedia) => hidden <video> element => drawn every
+      animation frame onto the big <canvas id="out"> together with the overlay
+      (reading, time, label, scrolling pressure trace).
+  * Recording:
+      the <canvas id="out"> is captured with canvas.captureStream() and encoded
+      by MediaRecorder, so the recorded video contains exactly what is on screen.
+  * Time base:
+      everything (samples, markers, recording start/stop) uses
+      performance.now() in seconds ("PC time"). The trace in the video is drawn
+      "delayed" by a user-set amount so that pressure lines up with the
+      (laggy) camera image.
+  * Persistence:
+      only the settings in the side panel are kept (localStorage). Samples,
+      markers and video live in memory until exported; closing or reloading the
+      tab loses them (a warning is shown if there is unsaved data).
+-->
+<style>
+  /* ======================================================================
+     DESIGN TOKENS
+     All colours and the font stack are defined once here as CSS custom
+     properties and referenced with var(--name) below.
+     ====================================================================== */
+  :root{
+    /* page background, card/panel background, hairlines, main text, secondary text */
+    --paper:#edf0f2; --panel:#ffffff; --line:#ccd4da; --ink:#18222a; --muted:#566670;
+    /* primary buttons, text on primary, recording red, video stage background, trace yellow */
+    --accent:#0a6c74; --accent-ink:#ffffff; --rec:#c92d25; --stage:#0d1215; --trace:#ffd23f;
+    /* status-pill dot colours: connected, attention, off */
+    --ok:#1d9a5a; --warn:#d89a00; --off:#9aa7b0;
+    /* system UI font stack (Windows first, then macOS/others) */
+    --font:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;
+  }
+
+  /* ---------- base / reset ---------- */
+  /* width/height include padding and border - makes grid sizing predictable */
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  /* tabular-nums: all digits equally wide, so changing numbers don't "jitter" */
+  body{background:var(--paper);color:var(--ink);font:15px/1.45 var(--font);font-variant-numeric:tabular-nums}
+  /* form controls don't inherit fonts by default in most browsers */
+  button,input,select{font:inherit;color:inherit}
+  h1{font-size:1.35rem;margin:0;font-weight:650;letter-spacing:-.01em}
+  h2{font-size:.95rem;margin:0 0 .6rem;font-weight:650}
+  p{margin:0}
+
+  /* ---------- top header bar with title and status pills ---------- */
+  .top{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center;justify-content:space-between;
+       padding:16px 24px;border-bottom:1px solid var(--line);background:var(--panel)}
+  .top p{color:var(--muted);font-size:.9rem;margin-top:2px}
+  /* status "pills" (Sensor / Camera) - rounded badges with a coloured dot (<i>) */
+  .pills{display:flex;gap:10px;flex-wrap:wrap}
+  .pill{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid var(--line);
+        border-radius:999px;font-size:.85rem;background:var(--paper)}
+  .pill i{width:9px;height:9px;border-radius:50%;background:var(--off)}
+  /* JS sets class "ok" / "warn" / "off" on the pill to change the dot colour */
+  .pill.ok i{background:var(--ok)} .pill.warn i{background:var(--warn)}
+  .pill b{font-weight:600}
+
+  /* ---------- main two-column layout: video+readouts | settings side panel ---------- */
+  /* minmax(0,1fr) lets the left column shrink below its content width (canvas) */
+  .layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:24px;padding:20px 24px;max-width:1500px;margin:0 auto}
+  /* narrow screens: stack the side panel below the video */
+  @media (max-width:1000px){.layout{grid-template-columns:1fr}}
+
+  /* video "stage": dark box around the composite canvas; line-height:0 removes the gap under inline canvas */
+  .stage{background:var(--stage);border-radius:4px;overflow:hidden;line-height:0}
+  /* the canvas has a fixed internal resolution (set by JS); CSS scales it to the column width */
+  #out{width:100%;height:auto;display:block}
+
+  /* ---------- numeric readout strip under the video (now / peak / lowest) ---------- */
+  .readout{display:grid;grid-template-columns:2fr 1fr 1fr;gap:0;margin-top:12px;border:1px solid var(--line);background:var(--panel)}
+  .readout > div{padding:10px 16px;border-left:1px solid var(--line)}
+  .readout > div:first-child{border-left:0}
+  .readout small{display:block;color:var(--muted);font-size:.8rem}
+  .readout .big{font-size:2.6rem;line-height:1.1;font-weight:650;letter-spacing:-.02em}
+  .readout .mid{font-size:1.5rem;line-height:1.3;font-weight:600}
+  .readout .unit{font-size:.95rem;font-weight:500;color:var(--muted);margin-left:.3em;letter-spacing:0}
+  .readout button{margin-top:4px}
+
+  /* ---------- action row (record/snapshot/CSV) and marker row ---------- */
+  .actions,.marks{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+  .marks span{color:var(--muted);font-size:.9rem;margin-right:2px}
+  /* the free-text note field takes the remaining width of the marker row */
+  .marks input{flex:1 1 160px;min-width:120px}
+
+  /* ---------- buttons ---------- */
+  button{border:1px solid var(--line);background:var(--panel);padding:7px 14px;border-radius:4px;cursor:pointer}
+  button:hover:not(:disabled){border-color:#8fa0ab}
+  button:disabled{opacity:.45;cursor:default}
+  /* .primary: teal "Connect sensor" / "Start camera" buttons */
+  button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+  button.primary:hover:not(:disabled){background:#08575e;border-color:#08575e}
+  /* .rec: red record button; JS adds .on while recording (inverts the colours) */
+  button.rec{background:var(--rec);border-color:var(--rec);color:#fff;font-weight:600}
+  button.rec.on{background:#fff;color:var(--rec)}
+  button.small{padding:3px 10px;font-size:.85rem}
+  /* clear keyboard-focus ring (only shown for keyboard navigation, not mouse clicks) */
+  :focus-visible{outline:3px solid #2b8cff;outline-offset:2px}
+  input[type=text],input[type=number],select{border:1px solid var(--line);border-radius:4px;padding:6px 8px;background:#fff;min-width:0}
+  input[type=range]{width:100%}
+
+  /* ---------- status message line (#msg) and recording timer ---------- */
+  #msg{min-height:1.4em;margin-top:8px;font-size:.9rem;color:var(--muted)}
+  /* JS sets class "err" or "ok" on #msg to colour the message */
+  #msg.err{color:var(--rec)} #msg.ok{color:var(--ok)}
+  /* min-width stops the buttons to the right from shifting as the timer text changes */
+  .rectime{font-weight:600;color:var(--rec);min-width:4.5em}
+
+  /* ---------- "Whole session" overview chart ---------- */
+  .sessionhead{display:flex;justify-content:space-between;align-items:baseline;margin:22px 0 6px}
+  .sessionhead span{color:var(--muted);font-size:.85rem}
+  /* CSS size is fixed here; JS matches the canvas's internal pixel size to it (x devicePixelRatio) */
+  #sess{width:100%;height:220px;display:block;background:#fff;border:1px solid var(--line)}
+
+  /* ---------- side panel (settings) ---------- */
+  .side section{padding:0 0 16px;margin-bottom:16px;border-bottom:1px solid var(--line)}
+  .side section:last-child{border-bottom:0}
+  /* .row: label on the left, 150 px control on the right; .row.full: label above a full-width control */
+  .row{display:grid;grid-template-columns:1fr 150px;gap:8px 10px;align-items:center;margin:7px 0}
+  .row.full{grid-template-columns:1fr}
+  .row label{color:var(--ink)}
+  /* .check: checkbox followed by its label */
+  .check{display:flex;gap:8px;align-items:center;margin:7px 0}
+  .btnrow{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+  .hint{color:var(--muted);font-size:.83rem;margin-top:6px}
+  .hint code{background:#e3e8eb;padding:0 4px;border-radius:3px}
+  /* yellow warning box (e.g. "Web Serial not available") */
+  .notice{background:#fff4d6;border:1px solid #e6c765;padding:8px 10px;border-radius:4px;font-size:.88rem;margin:8px 0}
+  /* <output> elements show the current value of the range sliders */
+  output{color:var(--muted);font-size:.85rem}
+  .credit{color:var(--muted);font-size:.85rem}
+  .credit b{color:var(--ink);font-weight:650}
+  .foot{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between;
+        padding:14px 24px;border-top:1px solid var(--line);background:var(--panel)}
+
+  /* ---------- "Version info" modal dialog ---------- */
+  dialog{border:1px solid var(--line);border-radius:6px;padding:20px 24px;max-width:460px;width:calc(100% - 32px);color:var(--ink);background:var(--panel)}
+  dialog::backdrop{background:rgba(13,18,21,.5)}
+  dialog h2{font-size:1.1rem;margin-bottom:.2rem}
+  /* two-column definition list: term | value */
+  dialog dl{display:grid;grid-template-columns:auto 1fr;gap:5px 16px;margin:14px 0}
+  dialog dt{color:var(--muted)} dialog dd{margin:0}
+  dialog .actions{justify-content:flex-end;margin-top:14px}
+
+  /* The <video> element only acts as a frame source for the canvas. It must stay
+     in the document and "visible" (not display:none) or some browsers stop
+     decoding frames, so it is shrunk to 1 px and made transparent instead. */
+  video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+
+<!-- =====================================================================
+     HEADER: title, credit and live status pills.
+     The pill classes and texts are updated by refreshUI() in the script.
+     ===================================================================== -->
+<header class="top">
+  <div>
+    <h1>Ear equalization</h1>
+    <p>Nasal pressure during middle-ear equalization</p>
+    <p class="credit">Created by <b>Teknosofen</b></p>
+  </div>
+  <div class="pills" aria-label="Connection status">
+    <!-- Sensor status: "not connected" / "connected · NN Hz" / "connected · no data" / "simulated · NN Hz" -->
+    <span class="pill off" id="pillSensor"><i></i><b>Sensor</b><span id="pillSensorTxt">not connected</span></span>
+    <!-- Camera status: "off" or "<camera name> · <width>×<height>" -->
+    <span class="pill off" id="pillCam"><i></i><b>Camera</b><span id="pillCamTxt">off</span></span>
+    <button class="small" id="btnVersion">Version info</button>
+  </div>
+</header>
+
+<!-- =====================================================================
+     MAIN AREA: left column = video, readouts, actions, session chart;
+                right column (aside) = settings.
+     ===================================================================== -->
+<main class="layout">
+  <section>
+    <!-- Composite canvas: camera image + overlay. This is also the recorded video.
+         1280x960 is only the initial size; drawComposite() resizes it to the camera resolution. -->
+    <div class="stage"><canvas id="out" width="1280" height="960"></canvas></div>
+
+    <!-- Live numbers. ".u-disp" spans are filled with the display unit by readCfg(). -->
+    <div class="readout">
+      <div><small>Pressure now</small><span class="big" id="rdNow">—</span><span class="unit u-disp"></span></div>
+      <div><small>Peak</small><span class="mid" id="rdPeak">—</span><span class="unit u-disp"></span></div>
+      <div><small>Lowest</small><span class="mid" id="rdMin">—</span><span class="unit u-disp"></span><br>
+        <button class="small" id="btnResetPeak" title="Reset peak and lowest">Reset</button></div>
+    </div>
+
+    <!-- Recording and export actions. CSV/Clear start disabled until there is data. -->
+    <div class="actions">
+      <button class="rec" id="btnRec">Start recording</button>
+      <span class="rectime" id="recTime"></span>
+      <button id="btnSnap">Snapshot (PNG)</button>
+      <button id="btnCsv" disabled>Save CSV</button>
+      <button id="btnClear" disabled>Clear data</button>
+    </div>
+    <!-- Event markers. Buttons with data-mark add a marker with that label;
+         "Mark" (or the M key) uses the free-text note. -->
+    <div class="marks">
+      <span>Mark event:</span>
+      <button data-mark="Valsalva">Valsalva</button>
+      <button data-mark="Toynbee">Toynbee</button>
+      <button data-mark="Frenzel">Frenzel</button>
+      <button data-mark="Swallow">Swallow</button>
+      <input type="text" id="markNote" placeholder="Note (press M to mark)" aria-label="Marker note">
+      <button id="btnMark">Mark</button>
+    </div>
+    <!-- Transient status/error messages (role=status so screen readers announce them). -->
+    <p id="msg" role="status"></p>
+
+    <!-- Overview of the entire session (all samples since start/clear), redrawn ~7 times/s. -->
+    <div class="sessionhead"><h2>Whole session</h2><span id="sessInfo">no data yet</span></div>
+    <canvas id="sess"></canvas>
+  </section>
+
+  <!-- ===================================================================
+       SETTINGS PANEL. Every input/select with an id listed in PERSIST (script)
+       is saved to localStorage and restored on the next visit.
+       =================================================================== -->
+  <aside class="side">
+    <!-- ---- Sensor connection ---- -->
+    <section>
+      <h2>Sensor</h2>
+      <!-- Shown by init() if navigator.serial is missing (Firefox, Safari, mobile). -->
+      <div id="noSerial" class="notice" hidden>Web Serial is not available in this browser. Use Chrome or Edge on a desktop computer.</div>
+      <div class="btnrow">
+        <button class="primary" id="btnSerial">Connect sensor</button>
+      </div>
+      <!-- Baud rate: only relevant for USB-UART bridges; native USB CDC (XIAO ESP32C3) ignores it. -->
+      <div class="row"><label for="baud">Baud rate</label>
+        <select id="baud"><option>115200</option><option>9600</option><option>57600</option><option>230400</option><option>460800</option><option>921600</option></select></div>
+      <!-- Built-in waveform generator for testing without hardware (not persisted). -->
+      <div class="check"><input type="checkbox" id="simOn"><label for="simOn">Simulated sensor (no hardware)</label></div>
+      <!-- Raw text of the last received line - useful for debugging the firmware output. -->
+      <p class="hint">Last line received: <code id="lastLine">—</code></p>
+    </section>
+
+    <!-- ---- Camera (otoscope) ---- -->
+    <section>
+      <h2>Camera</h2>
+      <div class="btnrow"><button class="primary" id="btnCam">Start camera</button></div>
+      <!-- Filled by listCameras(); device names only appear after camera permission is granted. -->
+      <div class="row"><label for="camSel">Camera</label><select id="camSel"><option value="">Default camera</option></select></div>
+      <!-- Requested resolution ("ideal" constraint - the camera may pick the nearest it supports). -->
+      <div class="row"><label for="res">Resolution</label>
+        <select id="res"><option value="0x0">Auto</option><option value="640x480">640 × 480</option><option value="1280x720">1280 × 720</option><option value="1280x1024">1280 × 1024</option><option value="1920x1080">1920 × 1080</option></select></div>
+      <!-- Image orientation; applied when drawing to the canvas, so it also affects the recording. -->
+      <div class="check"><input type="checkbox" id="mirror"><label for="mirror">Mirror image</label></div>
+      <div class="check"><input type="checkbox" id="flipV"><label for="flipV">Flip upside down</label></div>
+      <p class="hint">Close any other program that uses the camera (e.g. the Welch Allyn viewer) first.</p>
+    </section>
+
+    <!-- ---- Unit conversion, scaling and zeroing ---- -->
+    <section>
+      <h2>Calibration</h2>
+      <!-- Unit of the numbers the firmware sends (the provided firmware sends Pa). -->
+      <div class="row"><label for="inUnit">Sensor sends</label>
+        <select id="inUnit"><option>Pa</option><option>daPa</option><option>hPa</option><option>kPa</option><option>mmHg</option><option>cmH2O</option><option>mmH2O</option><option>psi</option></select></div>
+      <!-- Unit for the readouts, overlay, charts and the last CSV column. -->
+      <div class="row"><label for="dispUnit">Show as</label>
+        <select id="dispUnit"><option>mmHg</option><option>daPa</option><option>Pa</option><option>cmH2O</option><option>mmH2O</option><option>hPa</option><option>kPa</option></select></div>
+      <!-- Gain correction: pressure = (raw - zero) × scale. Applied to new samples only. -->
+      <div class="row"><label for="scale">Scale factor</label><input type="number" id="scale" value="1" step="any"></div>
+      <!-- Moving-average window for the numeric readouts and peak/lowest (not for the plotted trace or CSV). -->
+      <div class="row"><label for="smooth">Readout averaging (ms)</label><input type="number" id="smooth" value="100" min="0" max="2000" step="10"></div>
+      <div class="btnrow"><button id="btnZero">Zero now (Z)</button></div>
+      <!-- Auto-zero: average of the first 1 s after connecting becomes the zero offset. -->
+      <div class="check"><input type="checkbox" id="autoZero" checked><label for="autoZero">Zero automatically when a sensor connects</label></div>
+      <p class="hint">Zero offset: <code id="zeroTxt">0 Pa</code>. Zero with the nose olive open to the air.</p>
+    </section>
+
+    <!-- ---- What is drawn on top of the video ---- -->
+    <section>
+      <h2>Overlay on video</h2>
+      <div class="check"><input type="checkbox" id="showReadout" checked><label for="showReadout">Show reading</label></div>
+      <div class="check"><input type="checkbox" id="showTrace" checked><label for="showTrace">Show pressure trace</label></div>
+      <!-- Length of the scrolling trace in the video overlay, in seconds. -->
+      <div class="row"><label for="win">Trace window</label>
+        <select id="win"><option value="5">5 s</option><option value="10" selected>10 s</option><option value="20">20 s</option><option value="30">30 s</option><option value="60">60 s</option></select></div>
+      <!-- Y axis: automatic (follows the data) or fixed limits (in the display unit). Applies to both charts. -->
+      <div class="row"><label for="yMode">Vertical range</label>
+        <select id="yMode"><option value="auto">Automatic</option><option value="fixed">Fixed</option></select></div>
+      <div class="row"><label for="yMin">Fixed minimum</label><input type="number" id="yMin" value="-20" step="any"></div>
+      <div class="row"><label for="yMax">Fixed maximum</label><input type="number" id="yMax" value="60" step="any"></div>
+      <!-- Overlay scale (60-160 %) and darkness of the boxes behind overlay text (0-90 %). -->
+      <div class="row full"><label for="ovSize">Size <output id="ovSizeV">100%</output></label><input type="range" id="ovSize" min="60" max="160" value="100"></div>
+      <div class="row full"><label for="ovOpacity">Background opacity <output id="ovOpacityV">55%</output></label><input type="range" id="ovOpacity" min="0" max="90" value="55"></div>
+      <!-- The overlay shows pressure from this many ms ago, to match the camera's latency. -->
+      <div class="row full"><label for="delay">Video delay <output id="delayV">150 ms</output></label><input type="range" id="delay" min="0" max="1000" step="10" value="150"></div>
+      <p class="hint">The camera image lags reality. Raise the delay until a pressure change lines up with what you see.</p>
+      <!-- Free text burned into the top-right corner of the video. -->
+      <div class="row full"><label for="label">Label shown in video</label><input type="text" id="label" placeholder="e.g. Right ear, Dr S"></div>
+    </section>
+
+    <!-- ---- CSV export options ---- -->
+    <section>
+      <h2>Export</h2>
+      <div class="row full"><label for="csvFmt">CSV format</label>
+        <select id="csvFmt"><option value="intl">Comma separator, decimal point</option><option value="se">Semicolon separator, decimal comma (Swedish Excel)</option></select></div>
+      <p class="hint">The file starts with a few <code>#</code> lines describing the session (start time, units, zero offset, …).</p>
+      <p class="hint">Columns: time_s, device_ms, raw_Pa, pressure_Pa, pressure in the chosen unit, recording_time_s, marker.</p>
+      <p class="hint">Expected sensor lines: <code>milliseconds,pressure</code></p>
+    </section>
+  </aside>
+</main>
+
+<footer class="foot">
+  <span class="credit">Ear equalization · created by <b>Teknosofen</b></span>
+  <!-- All elements with class "ver" get the VERSION constant from the script. -->
+  <span class="credit">Version <span class="ver"></span></span>
+</footer>
+
+<!-- "Version info" modal. Capability fields are filled in when it is opened. -->
+<dialog id="verDlg" aria-labelledby="verTitle">
+  <h2 id="verTitle">Ear equalization</h2>
+  <p class="credit">Created by <b>Teknosofen</b></p>
+  <dl>
+    <dt>Version</dt><dd><span class="ver"></span></dd>
+    <dt>Released</dt><dd id="verDate"></dd>
+    <dt>Web Serial</dt><dd id="verSerial"></dd>
+    <dt>Camera access</dt><dd id="verCam"></dd>
+    <dt>Video recording</dt><dd id="verRec"></dd>
+    <dt>Browser</dt><dd id="verUA"></dd>
+  </dl>
+  <p class="hint">Sensor lines expected: <code>milliseconds,pressure</code>. All data stays in this browser; nothing is uploaded.</p>
+  <div class="actions"><button class="primary" id="btnVerClose">Close</button></div>
+</dialog>
+
+<!-- Hidden frame source for the camera stream (see the CSS note on "video").
+     muted + playsinline + autoplay are required for autoplay to be allowed. -->
+<video id="vid" playsinline muted autoplay></video>
+
+<script>
+/* =========================================================================
+   APPLICATION SCRIPT
+   Wrapped in an immediately-invoked arrow function so that nothing leaks
+   into the global (window) scope. 'use strict' turns silent mistakes (e.g.
+   assigning to an undeclared variable) into errors.
+   ========================================================================= */
+(() => {
+'use strict';
+
+/* ---------- constants & helpers ---------- */
+
+// Font stack used when drawing text on the canvases (canvas cannot use CSS var()).
+const FONT = '"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif';
+// Supported pressure units.
+//   f   = how many pascal one unit is (multiply by f to go unit -> Pa,
+//         divide by f to go Pa -> unit)
+//   dec = number of decimals shown for that unit in readouts/overlay
+// Internally ALL pressures are stored in Pa.
+const UNITS = {            // factor = Pa per unit, dec = display decimals
+  Pa:{f:1,dec:0}, daPa:{f:10,dec:1}, hPa:{f:100,dec:2}, kPa:{f:1000,dec:3},
+  mmHg:{f:133.322,dec:1}, cmH2O:{f:98.0665,dec:1}, mmH2O:{f:9.80665,dec:0}, psi:{f:6894.757,dec:3}
+};
+// Version shown in the footer and the Version dialog. Bump on functional changes.
+const VERSION = '1.2.0', RELEASED = '2026-11-15';
+// Shorthand for document.getElementById.
+const $ = id => document.getElementById(id);
+// Monotonic high-resolution clock in SECONDS. This is the single time base for
+// the whole app ("PC time"). Unlike Date.now() it never jumps when the system
+// clock is adjusted. Its zero point is when the page was loaded.
+const now = () => performance.now() / 1000;
+// Limit x to the range [a, b].
+const clamp = (x,a,b) => Math.min(b, Math.max(a,x));
+// Main composite canvas (video + overlay) and its 2D drawing context.
+const cv = $('out'), ctx = cv.getContext('2d');
+// "Whole session" overview chart canvas and its context.
+const sessCv = $('sess'), sctx = sessCv.getContext('2d');
+// Hidden <video> element that receives the camera stream.
+const video = $('vid');
+
+/* ---------- state ---------- */
+// S holds ALL mutable runtime state in one object, grouped by topic.
+const S = {
+  // Sample storage: four parallel arrays, same index = same sample.
+  //   tPc  : sample time on the PC clock (s, from now()), strictly increasing
+  //   tDev : device timestamp as received (ms), NaN if the line had none
+  //   raw  : pressure converted to Pa, BEFORE zero offset and scale factor
+  //   corr : (raw - zeroPa) * scale, i.e. the pressure that is displayed/exported
+  tPc:[], tDev:[], raw:[], corr:[],           // per-sample arrays (time in PC seconds, Pa)
+  // sessionStart: tPc of the first sample (t = 0 in charts and CSV)
+  // zeroPa      : current zero offset in Pa
+  // az          : auto-zero accumulator while auto-zeroing is in progress, else null
+  sessionStart:null, zeroPa:0, az:null,
+  // markers: [{t (PC s), label}]; recs: recording intervals [{start, end|null}] (PC s)
+  markers:[], recs:[],
+  // Device-clock -> PC-clock mapping (see addSample):
+  //   devOffset: estimated (PC time - device time) in s; Infinity = not yet known
+  //   lastDevS : previous device time (s), used to detect a device reset
+  //   lastArr  : PC arrival time of the previous sample
+  //   lastTp   : tPc of the previous sample (to keep timestamps strictly increasing)
+  devOffset:Infinity, lastDevS:-Infinity, lastArr:null, lastTp:-Infinity,
+  // Highest and lowest smoothed pressure (Pa) since the last reset/zero.
+  peak:-Infinity, min:Infinity,
+  // Web Serial: port object, active reader, promise for the read loop,
+  // "user asked to close" flag, and "port is open" flag.
+  port:null, reader:null, loopDone:null, wantClose:false, serialOpen:false,
+  // Simulator: {start, t} while running, plus its setInterval handle.
+  sim:null, simTimer:null,
+  // Link statistics: time of last received line, its text, and the
+  // samples-per-second counter shown in the sensor pill.
+  lastRx:0, lastLine:'', rateCount:0, rateT:now(), rate:0,
+  // Camera: MediaStream, camera name, and "WxH" text for the pill.
+  stream:null, camLabel:'', camInfo:'',
+  // Video recording: MediaRecorder, collected data chunks, recording flag,
+  // PC time recording started, and the actual MIME type used.
+  rec:null, chunks:[], recording:false, recStartAbs:0, recMime:'',
+  // dirty     : there is data not yet saved as CSV (triggers the leave-page warning)
+  // openedAt  : PC time the serial port was opened
+  // sinceOpen : number of samples received since then
+  // warned    : "no numeric lines" warning already shown for this connection
+  dirty:false, openedAt:0, sinceOpen:0, warned:false
+};
+// Snapshot of the settings panel as plain values, rebuilt by readCfg() on every change.
+let CFG = {};
+// Smoothed automatic Y ranges for the video overlay trace (YR) and the session chart (YR2).
+// init=false means "jump straight to the next computed range".
+const YR = {init:false, lo:-10, hi:10}, YR2 = {init:false, lo:-10, hi:10};
+
+/* ---------- settings ---------- */
+// Element ids whose values are saved in localStorage and restored on load.
+// (simOn and camSel are deliberately not persisted.)
+const PERSIST = ['baud','inUnit','dispUnit','scale','smooth','showReadout','showTrace','win','yMode','yMin','yMax',
+                 'ovSize','ovOpacity','delay','label','csvFmt','res','mirror','flipV','autoZero'];
+// Restore saved settings into the form controls. Unknown/missing keys are
+// skipped, and a <select> whose saved value no longer exists falls back to its
+// first option. Errors (corrupt JSON, storage blocked) are ignored, leaving
+// the defaults from the HTML.
+function loadSettings(){
+  try{
+    const s = JSON.parse(localStorage.getItem('earPressure.v1') || '{}');
+    for(const id of PERSIST){
+      if(!(id in s)) continue;
+      const el = $(id);
+      if(el.type === 'checkbox') el.checked = !!s[id]; else el.value = s[id];
+      if(el.tagName === 'SELECT' && el.selectedIndex < 0) el.selectedIndex = 0;
+    }
+  }catch(e){}
+}
+// Save the current value of every PERSIST control as one JSON object.
+// Storage errors (private mode, quota) are silently ignored.
+function saveSettings(){
+  try{
+    const s = {};
+    for(const id of PERSIST){ const el = $(id); s[id] = el.type === 'checkbox' ? el.checked : el.value; }
+    localStorage.setItem('earPressure.v1', JSON.stringify(s));
+  }catch(e){}
+}
+// Read all settings controls into CFG (converted to numbers/booleans) and
+// update the dependent UI: slider value labels, enabled state of the fixed
+// Y-range inputs, and the unit labels next to the readouts.
+// Note: "+x || 1" means an empty/zero/invalid scale becomes 1.
+function readCfg(){
+  CFG = {
+    inUnit:$('inUnit').value, dispUnit:$('dispUnit').value,
+    scale:+$('scale').value || 1, smoothMs:clamp(+$('smooth').value || 0, 0, 2000),
+    showReadout:$('showReadout').checked, showTrace:$('showTrace').checked,
+    win:+$('win').value, yFixed:$('yMode').value === 'fixed',
+    yMin:+$('yMin').value, yMax:+$('yMax').value,
+    ovScale:+$('ovSize').value/100, ovOp:+$('ovOpacity').value/100, delayS:+$('delay').value/1000,
+    label:$('label').value.trim(), mirror:$('mirror').checked, flipV:$('flipV').checked,
+    se:$('csvFmt').value === 'se', autoZero:$('autoZero').checked
+  };
+  $('ovSizeV').textContent = $('ovSize').value + '%';
+  $('ovOpacityV').textContent = $('ovOpacity').value + '%';
+  $('delayV').textContent = $('delay').value + ' ms';
+  $('yMin').disabled = $('yMax').disabled = !CFG.yFixed;
+  document.querySelectorAll('.u-disp').forEach(e => e.textContent = CFG.dispUnit);
+}
+
+/* ---------- messages ---------- */
+// Show a status message under the marker row for 9 s.
+//   kind: 'ok' (green), 'err' (red) or undefined (grey).
+// A new message replaces the previous one and restarts the 9 s timer.
+let msgTimer;
+function msg(text, kind){
+  const m = $('msg'); m.textContent = text; m.className = kind || '';
+  clearTimeout(msgTimer); msgTimer = setTimeout(() => { m.textContent = ''; m.className = ''; }, 9000);
+}
+
+/* ---------- data handling ---------- */
+// Binary search in S.tPc (sorted ascending): returns the index of the last
+// sample with time <= t, or -1 if t is before the first sample. O(log n), so
+// fast even for hours of 100 Hz data.
+function idxAt(t){            // last sample index with time <= t, or -1
+  let lo = 0, hi = S.tPc.length - 1, r = -1;
+  while(lo <= hi){ const m = (lo + hi) >> 1; if(S.tPc[m] <= t){ r = m; lo = m + 1; } else hi = m - 1; }
+  return r;
+}
+// Mean of the corrected pressure (Pa) over the window [tPc[i] - ms, tPc[i]],
+// walking backwards from index i. Always includes sample i itself and at
+// most 1000 samples. Returns null if i < 0. Used for the "smoothed" readouts.
+function avgAtIdx(i, ms){
+  if(i < 0) return null;
+  const tmin = S.tPc[i] - ms/1000; let sum = 0, c = 0;
+  for(let j = i; j >= 0 && c < 1000 && (c === 0 || S.tPc[j] > tmin); j--){ sum += S.corr[j]; c++; }
+  return sum / c;
+}
+// Called whenever a new data source starts (serial connect or simulator on).
+// Forgets the old device-clock mapping (the new source has its own clock)
+// and, if enabled, starts the 1-second auto-zero accumulator. idx0 is the
+// index of the first sample that belongs to the new stream.
+function beginStream(){
+  S.devOffset = Infinity; S.lastDevS = -Infinity; S.lastArr = null;
+  S.az = CFG.autoZero ? {start:null, sum:0, n:0, idx0:S.tPc.length} : null;
+}
+// Store one incoming sample.
+//   devMs : device timestamp in ms, or null if the line had only a value
+//   val   : pressure in the unit selected under "Sensor sends"
+//
+// TIMESTAMPING: USB delivers lines in bursts with variable latency, so the
+// PC arrival time is a noisy estimate of when a sample was taken. The device
+// timestamp is exact but on a different clock. The mapping used is
+//     tPc = deviceTime + devOffset,
+// where devOffset is the SMALLEST (arrival - deviceTime) seen so far: the
+// sample that arrived with the least delay gives the best offset estimate.
+// To follow the slow drift between the two crystals, the offset is nudged
+// upwards by 100 ppm of elapsed time per sample, so that newer low-latency
+// samples can pull it down again.
+function addSample(devMs, val){
+  const arr = now(); let tp;
+  if(devMs != null){
+    const ds = devMs / 1000;
+    // Device time went backwards by more than 0.5 s -> the board was reset
+    // (or re-plugged): start a fresh offset estimate.
+    if(ds < S.lastDevS - 0.5) S.devOffset = Infinity;            // device clock restarted
+    S.lastDevS = ds;
+    const off = arr - ds;
+    if(isFinite(S.devOffset) && S.lastArr != null) S.devOffset += (arr - S.lastArr) * 1e-4;   // let estimate follow drift
+    if(off < S.devOffset) S.devOffset = off;                     // lowest latency = best clock estimate
+    tp = ds + S.devOffset;
+  } else tp = arr;                                               // no device time: use arrival time
+  S.lastArr = arr;
+  // Guarantee strictly increasing times (required by the binary search idxAt).
+  if(tp <= S.lastTp) tp = S.lastTp + 1e-6;
+  S.lastTp = tp;
+
+  // Convert to Pa using the "Sensor sends" unit.
+  const pa = val * UNITS[CFG.inUnit].f;
+  // AUTO-ZERO: during the first second of a stream, accumulate the raw
+  // values. When 1 s has passed, their mean becomes the zero offset, the
+  // samples collected during that second are recomputed ("backfilled") with
+  // the new offset, and peak/lowest are reset.
+  if(S.az){
+    if(S.az.start == null) S.az.start = tp;
+    S.az.sum += pa; S.az.n++;
+    if(tp - S.az.start >= 1){
+      S.zeroPa = S.az.sum / S.az.n;
+      for(let j = S.az.idx0; j < S.raw.length; j++) S.corr[j] = (S.raw[j] - S.zeroPa) * CFG.scale;   // backfill the zeroing second
+      S.az = null; S.peak = -Infinity; S.min = Infinity;
+      msg('Zeroed automatically (offset ' + S.zeroPa.toFixed(1) + ' Pa).', 'ok');
+    }
+  }
+  // Apply zero offset and gain.
+  const corr = (pa - S.zeroPa) * CFG.scale;
+  // The very first sample of the session defines t = 0.
+  if(S.tPc.length === 0) S.sessionStart = tp;
+  S.tPc.push(tp); S.tDev.push(devMs == null ? NaN : devMs); S.raw.push(pa); S.corr.push(corr);
+  S.dirty = true; S.sinceOpen++;
+
+  // Update peak/lowest from the SMOOTHED value (not while auto-zeroing,
+  // because the offset is not known yet).
+  if(!S.az){
+    const sm = avgAtIdx(S.tPc.length - 1, CFG.smoothMs);
+    if(sm > S.peak) S.peak = sm;
+    if(sm < S.min) S.min = sm;
+  }
+  // Samples-per-second statistic, recomputed about once per second.
+  S.rateCount++;
+  if(arr - S.rateT >= 1){ S.rate = S.rateCount / (arr - S.rateT); S.rateCount = 0; S.rateT = arr; }
+}
+// Parse one text line from the sensor.
+//   "# ..."            -> comment/status, ignored (but shown as "last line")
+//   "<ms>,<value>"     -> sample with device timestamp
+//   "<value>"          -> sample timestamped on arrival
+// Fields may be separated by comma, semicolon or whitespace. A line with any
+// non-numeric field is dropped. If there are more than 2 fields, only the
+// first two are used.
+function handleLine(line){
+  S.lastLine = line; S.lastRx = now();
+  if(line[0] === '#') return;
+  const p = line.split(/[\s,;]+/).filter(Boolean).map(Number);
+  if(!p.length || p.some(x => !isFinite(x))) return;
+  if(p.length >= 2) addSample(p[0], p[1]); else addSample(null, p[0]);
+}
+// Manual zero ("Zero now" / Z key): new zero offset = mean raw pressure over
+// the last 0.5 s. Applies to FUTURE samples only (already stored samples
+// keep their old correction). Also cancels a running auto-zero and resets
+// peak/lowest.
+function zeroNow(){
+  const n = S.raw.length;
+  if(!n){ msg('No data to zero yet.', 'err'); return; }
+  const tmin = S.tPc[n-1] - 0.5; let sum = 0, c = 0;
+  for(let j = n-1; j >= 0 && S.tPc[j] > tmin; j--){ sum += S.raw[j]; c++; }
+  S.zeroPa = c ? sum / c : S.raw[n-1]; S.az = null; S.peak = -Infinity; S.min = Infinity;
+  msg('Zeroed (offset ' + S.zeroPa.toFixed(1) + ' Pa).', 'ok');
+}
+// Add an event marker at the current PC time (i.e. the moment the button or
+// key was pressed - NOT shifted by the video delay). Requires at least one
+// sample so that the marker can be related to the time axis.
+function addMarker(label){
+  if(!S.tPc.length){ msg('Markers need data — connect the sensor or switch on the simulator.', 'err'); return; }
+  S.markers.push({t:now(), label:label || 'Mark'});
+  msg('Marked: ' + (label || 'Mark'), 'ok');
+}
+
+/* ---------- simulated sensor ---------- */
+// Same 16-second pattern as simulatedPa() in the firmware (Valsalva ramp to
+// ~5000 Pa with a wobble, then a swallow at 8 s), plus a constant 40 Pa
+// "sensor offset" (to demonstrate auto-zero) and +/-20 Pa noise.
+// t = simulated time in seconds; returns Pa.
+function simPa(t){
+  const p = t % 16;                                                   // position within the 16 s cycle
+  const sstep = x => { x = clamp(x,0,1); return x*x*(3-2*x); };       // smoothstep easing
+  let v = 0;
+  if(p >= 1.0 && p < 4.5){
+    const up = sstep((p-1.0)/0.8), down = 1 - sstep((p-3.9)/0.6);
+    v = 5000 * up * down + (p > 1.8 && p < 3.9 ? 150*Math.sin(2*Math.PI*1.3*t) : 0);
+  } else if(p >= 8.0 && p < 8.3){ v = 1200*Math.sin(Math.PI*(p-8.0)/0.3); }
+  else if(p >= 8.3 && p < 8.8){ v = -900*Math.sin(Math.PI*(p-8.3)/0.5); }
+  return 40 + v + (Math.random()-0.5)*40;       // 40 Pa fake sensor offset + noise
+}
+// Runs every 20 ms. Generates all simulated 100 Hz samples (10 ms apart) that
+// are due since the last tick, so the effective rate stays at 100 Hz even if
+// the timer is late (e.g. throttled in a background tab). Values are divided
+// by the "Sensor sends" unit factor so that addSample() converts them back
+// to the intended Pa.
+function simTick(){
+  if(!S.sim) return;
+  const target = now() - S.sim.start;
+  while(S.sim.t <= target){
+    addSample(S.sim.t * 1000, simPa(S.sim.t) / UNITS[CFG.inUnit].f);
+    S.sim.t += 0.01;
+  }
+  S.lastRx = now(); S.lastLine = 'simulated';
+}
+// Start the simulator (refused while a real sensor is connected).
+function startSim(){
+  if(S.serialOpen){ $('simOn').checked = false; msg('Disconnect the sensor first.', 'err'); return; }
+  beginStream(); S.sim = {start:now(), t:0}; S.simTimer = setInterval(simTick, 20);
+}
+// Stop the simulator.
+function stopSim(){ clearInterval(S.simTimer); S.sim = null; S.simTimer = null; }
+
+/* ---------- serial ---------- */
+// "Connect sensor" / "Disconnect sensor" button handler.
+// On connect: stops the simulator, shows the browser's port picker
+// (requestPort must be triggered by a user gesture), opens the port at the
+// selected baud rate and starts the background read loop.
+async function toggleSerial(){
+  if(S.serialOpen){ await disconnectSerial(); return; }
+  if(!('serial' in navigator)){ msg('Web Serial is not available in this browser. Use Chrome or Edge.', 'err'); return; }
+  try{
+    if(S.sim){ $('simOn').checked = false; stopSim(); }
+    const port = await navigator.serial.requestPort();
+    await port.open({baudRate: +$('baud').value});
+    S.port = port; S.wantClose = false; S.serialOpen = true; S.lastLine = '';
+    S.openedAt = now(); S.sinceOpen = 0; S.warned = false;
+    beginStream();
+    // Deliberately not awaited: the loop runs until disconnect. The promise
+    // is kept so disconnectSerial() can wait for the loop to finish.
+    S.loopDone = readLoop(port);
+    msg('Sensor connected.', 'ok');
+  }catch(e){
+    S.serialOpen = false;
+    if(e.name !== 'NotFoundError') msg('Could not open the serial port: ' + e.message, 'err');   // NotFoundError = user cancelled
+  }
+}
+// Background read loop. Reads raw bytes, decodes UTF-8 text, splits it into
+// lines at '\n' and hands each non-empty, trimmed line (the '\r' is removed by
+// trim) to handleLine().
+// The outer while loop re-acquires a reader after recoverable errors such as
+// framing/overrun errors; it ends when the port goes away (unplugged:
+// port.readable becomes null) or when the user disconnects (wantClose).
+async function readLoop(port){
+  const dec = new TextDecoder(); let buf = '';
+  while(port.readable && !S.wantClose){
+    const reader = port.readable.getReader(); S.reader = reader;
+    try{
+      for(;;){
+        const {value, done} = await reader.read();
+        if(done) break;                                      // reader was cancelled
+        // {stream:true} keeps multi-byte characters split across chunks intact.
+        buf += dec.decode(value, {stream:true});
+        let nl;
+        while((nl = buf.indexOf('\n')) >= 0){
+          const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+          if(line) handleLine(line);
+        }
+        // Safety valve: drop the buffer if no newline has arrived for 2000
+        // characters (binary garbage or wrong baud rate).
+        if(buf.length > 2000) buf = '';
+      }
+    }catch(e){ /* framing / overrun / unplugged: loop re-checks port.readable */ }
+    finally{ reader.releaseLock(); }
+  }
+  S.serialOpen = false;
+  if(!S.wantClose) msg('Sensor connection lost.', 'err');
+}
+// Orderly shutdown: flag the loop to stop, cancel the pending read (which
+// makes reader.read() resolve with done=true), wait for the loop to exit and
+// release its lock, then close the port. Every step is wrapped in try/catch
+// because the port may already be gone.
+async function disconnectSerial(){
+  S.wantClose = true;
+  try{ if(S.reader) await S.reader.cancel(); }catch(e){}
+  try{ await S.loopDone; }catch(e){}
+  try{ if(S.port) await S.port.close(); }catch(e){}
+  S.port = null; S.serialOpen = false; S.reader = null;
+  msg('Sensor disconnected.');
+}
+
+/* ---------- camera ---------- */
+// Parse the Resolution select value "WxH" into [w, h]. "0x0" (Auto) gives [0, 0].
+function resPreset(){ const [w,h] = $('res').value.split('x').map(Number); return [w,h]; }
+// Open a camera stream.
+//   id : deviceId to require ("exact"), or '' for the browser's default camera.
+// Resolution and 30 fps are "ideal" (soft) constraints; the camera chooses
+// the closest mode it supports. No audio is requested.
+function openStream(id){
+  const [w,h] = resPreset();
+  const v = {frameRate:{ideal:30}};
+  if(id) v.deviceId = {exact:id};
+  if(w){ v.width = {ideal:w}; v.height = {ideal:h}; }
+  return navigator.mediaDevices.getUserMedia({video:v, audio:false});
+}
+// Refill the Camera dropdown with all video inputs, keeping the current
+// selection if that device still exists. Before camera permission has been
+// granted, browsers hide device labels, hence the "Camera N" fallback.
+async function listCameras(){
+  const sel = $('camSel'), cur = sel.value;
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  sel.innerHTML = '<option value="">Default camera</option>';
+  devs.forEach((d,i) => {
+    const o = document.createElement('option'); o.value = d.deviceId; o.textContent = d.label || ('Camera ' + (i+1)); sel.appendChild(o);
+  });
+  if([...sel.options].some(o => o.value === cur)) sel.value = cur;
+}
+// Guess which camera is the otoscope from its name. Returns its deviceId or
+// null. "usb video" matches the generic name many UVC devices report, so on
+// a laptop with a built-in webcam the external USB camera is preferred.
+function pickPreferred(){
+  for(const o of $('camSel').options) if(o.value && /welch|allyn|macroview|otoscop|usb video/i.test(o.textContent)) return o.value;
+  return null;
+}
+// Turn getUserMedia error names into user-friendly messages.
+function camError(e){
+  const map = {
+    NotAllowedError:'Camera permission was denied. Allow it via the camera icon in the address bar.',
+    NotFoundError:'No camera found. Check the USB cable.',
+    NotReadableError:'The camera is in use by another program. Close the Welch Allyn viewer (or any other app using it) and try again.',
+    OverconstrainedError:'This camera does not support that resolution. Choose "Auto".'
+  };
+  msg(map[e.name] || ('Camera error: ' + e.message), 'err');
+}
+// Start (or restart) the camera.
+//  1. Open the selected camera, or the default one if "Default camera".
+//  2. Now that permission is granted, list cameras with their real names.
+//  3. If "Default camera" was selected and an otoscope-looking camera exists
+//     that is not the one opened, switch to it.
+//  4. Select the opened camera in the dropdown, remember name/resolution
+//     for the status pill, watch for unplugging, and start playback.
+async function startCamera(){
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ msg('Camera access is not available in this browser.', 'err'); return; }
+  stopCamera(true);
+  try{
+    const wanted = $('camSel').value;
+    let stream = await openStream(wanted);
+    await listCameras();                                   // device names are only visible after permission is granted
+    if(!wanted){
+      const pref = pickPreferred(), cur = stream.getVideoTracks()[0].getSettings().deviceId;
+      if(pref && pref !== cur){ stream.getTracks().forEach(t => t.stop()); stream = await openStream(pref); }
+    }
+    const track = stream.getVideoTracks()[0], st = track.getSettings();
+    if([...$('camSel').options].some(o => o.value === st.deviceId)) $('camSel').value = st.deviceId;
+    S.camLabel = track.label || 'Camera';
+    S.camInfo = (st.width && st.height) ? st.width + '×' + st.height : '';
+    // Fired when the camera is unplugged or taken away by the OS.
+    track.onended = () => { stopCamera(true); msg('Camera disconnected.', 'err'); };
+    video.srcObject = stream; S.stream = stream;
+    await video.play();
+    $('btnCam').textContent = 'Stop camera';
+  }catch(e){ stopCamera(true); camError(e); }
+}
+// Stop all camera tracks (which turns the camera LED off) and reset camera
+// state. The onended handler is removed first so that stopping on purpose
+// does not report "Camera disconnected". (The "silent" parameter is
+// currently unused.)
+function stopCamera(silent){
+  if(S.stream) S.stream.getTracks().forEach(t => { t.onended = null; t.stop(); });
+  S.stream = null; video.srcObject = null; S.camLabel = ''; S.camInfo = '';
+  $('btnCam').textContent = 'Start camera';
+}
+
+/* ---------- drawing helpers ---------- */
+// Start a rounded-rectangle path (falls back to a plain rectangle in
+// browsers without CanvasRenderingContext2D.roundRect). The caller then fills
+// it, strokes it or uses it as a clip.
+function rr(c, x, y, w, h, r){ c.beginPath(); if(c.roundRect) c.roundRect(x, y, w, h, r); else c.rect(x, y, w, h); }
+// Compute "nice" axis tick values (steps of 1, 2 or 5 x 10^n) covering
+// [lo, hi] with roughly `target` ticks.
+// Returns {ticks: [values], step, dec: decimals needed to print the step}.
+// Values within a tiny epsilon of 0 are snapped to exactly 0 so the zero line
+// is detected reliably and printed as "0", not "-0.000".
+function niceTicks(lo, hi, target){
+  const span = Math.max(hi - lo, 1e-9), raw = span / Math.max(1, target);
+  const mag = Math.pow(10, Math.floor(Math.log10(raw))), n = raw / mag;
+  const step = (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * mag;
+  const ticks = [];
+  for(let v = Math.ceil(lo/step - 1e-9) * step; v <= hi + 1e-9; v += step) ticks.push(Math.abs(v) < step*1e-6 ? 0 : v);
+  return {ticks, step, dec: Math.max(0, Math.ceil(-Math.log10(step) + 1e-9))};
+}
+// Format a number with an explicit sign: "+12.3" or "−4.0" (true minus sign,
+// U+2212, same width as "+"). Values that round to zero get no sign.
+function fmtSigned(v, dec){
+  const s = Math.abs(v).toFixed(dec);
+  return (Number(s) === 0 ? '' : (v < 0 ? '−' : '+')) + s;
+}
+// Format seconds as "MM:SS.s", e.g. 75.25 -> "01:15.3". Negative -> 00:00.0.
+function fmtTime(s){
+  s = Math.max(0, s); const m = Math.floor(s / 60);
+  return String(m).padStart(2,'0') + ':' + (s - m*60).toFixed(1).padStart(4,'0');
+}
+// Automatic Y range with hysteresis.
+//   dmin, dmax : data extent in the display unit
+//   st         : persistent state object (YR or YR2), updated and returned
+//   minSpan    : minimum range height (here 1333 Pa ~ 10 mmHg, in display unit)
+//   smooth     : 0..1, how fast the range may SHRINK per call
+// Zero is always included; if the data range is smaller than minSpan it is
+// widened (upwards for positive-only data, downwards for negative-only data,
+// symmetrically otherwise); 8 % padding is added. The range grows instantly
+// (so the trace never leaves the box) but shrinks gradually (no jumping).
+function autoRange(dmin, dmax, st, minSpan, smooth){
+  let lo = Math.min(0, dmin), hi = Math.max(0, dmax);
+  if(hi - lo < minSpan){
+    const need = minSpan - (hi - lo);
+    if(lo >= -1e-9) hi += need; else if(hi <= 1e-9) lo -= need; else { lo -= need/2; hi += need/2; }
+  }
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  if(!st.init){ st.lo = lo; st.hi = hi; st.init = true; }
+  else{
+    st.lo = lo < st.lo ? lo : st.lo + (lo - st.lo) * smooth;      // grows at once, shrinks slowly
+    st.hi = hi > st.hi ? hi : st.hi + (hi - st.hi) * smooth;
+  }
+  return st;
+}
+// Min and max of the corrected pressure, in the display unit, for the samples
+// between PC times t0 and t1 (starting from the last sample at or before t0).
+// Returns {mn:0, mx:0} if there are no samples in the window.
+function visibleExtent(t0, t1){
+  const f = 1 / UNITS[CFG.dispUnit].f, i0 = Math.max(0, idxAt(t0)), i1 = idxAt(t1);
+  let mn = Infinity, mx = -Infinity;
+  for(let i = i0; i <= i1; i++){ const v = S.corr[i] * f; if(v < mn) mn = v; if(v > mx) mx = v; }
+  return mn > mx ? {mn:0, mx:0} : {mn, mx};
+}
+
+/* Generic trace plot used by both the video overlay and the session chart */
+// Draws, inside rectangle R={x,y,w,h} of canvas context c, the pressure
+// between PC times t0 and t1 using Y range yr={lo,hi} (display unit).
+// Options object o:
+//   u       : scale factor for line widths/offsets (overlay size or devicePixelRatio)
+//   fs      : font size in px
+//   radius  : corner radius of the clip rectangle
+//   bg      : background fill (optional)
+//   recs    : true = shade the recording intervals in light red
+//   grid, zero, text, marker : colours for grid lines, the 0 line, labels, markers
+//   line    : trace colour; lw: trace width (multiplied by u)
+//   casing  : optional darker outline under the trace (readability on video)
+//   dot     : true = draw a dot at the newest sample
+// Drawing order: background -> recording shading -> time grid -> value grid
+// -> markers -> trace, all clipped to R.
+function plotTrace(c, R, t0, t1, yr, o){
+  const f = 1 / UNITS[CFG.dispUnit].f, u = o.u;
+  // Mapping functions: PC time -> x pixel, display-unit value -> y pixel (up = higher).
+  const X = t => R.x + (t - t0) / (t1 - t0) * R.w;
+  const Y = v => R.y + R.h - (v - yr.lo) / (yr.hi - yr.lo) * R.h;
+  c.save();
+  rr(c, R.x, R.y, R.w, R.h, o.radius || 0); c.clip();
+  if(o.bg){ c.fillStyle = o.bg; c.fillRect(R.x, R.y, R.w, R.h); }
+  if(o.recs){
+    // Recording intervals; an ongoing recording extends to "now".
+    c.fillStyle = 'rgba(201,45,37,.10)';
+    for(const r of S.recs){ const a = X(r.start), b = X(r.end == null ? now() : r.end); c.fillRect(a, R.y, b - a, R.h); }
+  }
+  c.font = o.fs + 'px ' + FONT; c.lineWidth = u;
+
+  // time grid (seconds since session start)
+  // Tick spacing is chosen for about one label per 110 (scaled) pixels.
+  // Labels are "12.5 s" for short spans and "m:ss" when the span exceeds 150 s.
+  const span = t1 - t0, ss = S.sessionStart == null ? t0 : S.sessionStart;
+  const ts = niceTicks(0, span, Math.max(3, Math.round(R.w / (u * 110)))).step;
+  c.strokeStyle = o.grid; c.fillStyle = o.text; c.textBaseline = 'bottom'; c.textAlign = 'left';
+  for(let s = Math.ceil((t0 - ss) / ts) * ts; s <= t1 - ss + 1e-9; s += ts){
+    if(s < -1e-9) continue;                                       // no ticks before t = 0
+    const x = X(ss + s);
+    c.beginPath(); c.moveTo(x, R.y); c.lineTo(x, R.y + R.h); c.stroke();
+    const lab = span > 150 ? Math.floor(s/60) + ':' + String(Math.round(s%60)).padStart(2,'0') : (Math.round(s*10)/10) + ' s';
+    c.fillText(lab, x + 3*u, R.y + R.h - 3*u);
+  }
+  // value grid
+  // About one horizontal line per 38 (scaled) pixels; the 0 line is drawn
+  // thicker and in its own colour. Value labels sit at the left edge, just
+  // above their line (or below it, if too close to the top edge).
+  const vt = niceTicks(yr.lo, yr.hi, Math.max(2, Math.round(R.h / (u * 38))));
+  for(const v of vt.ticks){
+    const y = Y(v);
+    c.strokeStyle = v === 0 ? o.zero : o.grid; c.lineWidth = (v === 0 ? 1.6 : 1) * u;
+    c.beginPath(); c.moveTo(R.x, y); c.lineTo(R.x + R.w, y); c.stroke();
+    if(y > R.y + R.h - o.fs * 2.0) continue;                       // keep clear of the time labels
+    c.fillStyle = o.text;
+    if(y - o.fs * 1.1 < R.y){ c.textBaseline = 'top'; c.fillText(v.toFixed(vt.dec), R.x + 5*u, y + 2*u); }
+    else{ c.textBaseline = 'bottom'; c.fillText(v.toFixed(vt.dec), R.x + 5*u, y - 2*u); }
+  }
+  // markers
+  // Dashed vertical line plus label at the top for each marker in the window.
+  c.setLineDash([5*u, 4*u]); c.lineWidth = 1.5*u; c.textBaseline = 'top';
+  for(const m of S.markers){
+    if(m.t < t0 || m.t > t1) continue;
+    const x = X(m.t);
+    c.strokeStyle = o.marker; c.beginPath(); c.moveTo(x, R.y); c.lineTo(x, R.y + R.h); c.stroke();
+    c.fillStyle = o.marker; c.fillText(m.label, x + 4*u, R.y + 3*u);
+  }
+  c.setLineDash([]);
+
+  // trace
+  // i0..i1 = samples to draw (starting one before t0 so the line enters
+  // from the left edge).
+  const i0 = Math.max(0, idxAt(t0)), i1 = idxAt(t1), cnt = i1 - i0 + 1;
+  if(cnt > 1){
+    const wpx = Math.max(1, Math.floor(R.w));
+    c.beginPath();
+    if(cnt <= wpx * 2){
+      // Few samples per pixel: draw every sample as a polyline point.
+      for(let i = i0; i <= i1; i++){
+        const x = X(S.tPc[i]), y = Y(S.corr[i] * f);
+        i === i0 ? c.moveTo(x, y) : c.lineTo(x, y);
+      }
+    }else{
+      // Many samples per pixel (e.g. a long session): MIN/MAX DECIMATION.
+      // For each pixel column, draw a vertical segment from the column's min
+      // to its max. This keeps short spikes visible (plain subsampling would
+      // lose them) and limits the path to ~2 points per pixel. The order
+      // (min first or max first) is chosen to continue from the previous
+      // point, which avoids long diagonal artefacts.
+      let col = null, mn = 0, mx = 0, prevY = null, first = true;
+      const emit = () => {
+        const x = R.x + col + 0.5, a = Y(mn), b = Y(mx);
+        const order = (prevY != null && Math.abs(prevY - a) > Math.abs(prevY - b)) ? [b, a] : [a, b];
+        for(const y of order){ first ? (c.moveTo(x, y), first = false) : c.lineTo(x, y); prevY = y; }
+      };
+      for(let i = i0; i <= i1; i++){
+        const cc = Math.floor((S.tPc[i] - t0) / span * wpx), v = S.corr[i] * f;
+        if(cc !== col){ if(col !== null) emit(); col = cc; mn = mx = v; }
+        else{ if(v < mn) mn = v; if(v > mx) mx = v; }
+      }
+      if(col !== null) emit();
+    }
+    c.lineJoin = 'round';
+    // Optional dark "casing" stroked first, twice as wide, so the trace stands out on bright video.
+    if(o.casing){ c.strokeStyle = o.casing; c.lineWidth = o.lw * 2 * u; c.stroke(); }
+    c.strokeStyle = o.line; c.lineWidth = o.lw * u; c.stroke();
+    if(o.dot){
+      // Dot on the newest visible sample (angle 7 rad > 2*pi = full circle).
+      const x = X(S.tPc[i1]), y = Y(S.corr[i1] * f);
+      c.fillStyle = o.line; c.beginPath(); c.arc(x, y, 4.5*u, 0, 7); c.fill();
+    }
+  }
+  c.restore();
+}
+
+/* ---------- video overlay ---------- */
+// Draw the overlay onto the composite canvas.
+//   c     : context; w, h : canvas size in px
+//   tDraw : PC time to display = now - video delay, so the numbers and the
+//           trace match what the (lagging) camera image shows.
+// All sizes are designed for a 720 px high canvas and scaled by u, so the
+// overlay looks the same at any camera resolution (times the Size slider).
+// Three blocks: big reading (top left), time/label/REC (top right) and the
+// scrolling trace (bottom).
+function drawOverlay(c, w, h, tDraw){
+  const u = (h / 720) * CFG.ovScale, m = 18 * u, bg = 'rgba(8,12,15,' + CFG.ovOp + ')';   // m = margin
+  const f = 1 / UNITS[CFG.dispUnit].f, dec = UNITS[CFG.dispUnit].dec;
+  const hasData = S.tPc.length > 0;
+  const i = idxAt(tDraw);
+  // Only show a value if the newest sample at tDraw is less than 1 s old (otherwise "—").
+  const fresh = i >= 0 && (tDraw - S.tPc[i]) < 1.0;
+  const val = fresh ? avgAtIdx(i, CFG.smoothMs) * f : null;
+
+  if(CFG.showReadout){
+    // Reading box: big value + unit, and "peak +NN" underneath when known.
+    // The box width is measured from the actual text widths.
+    const big = '700 ' + (72*u) + 'px ' + FONT, small = '500 ' + (24*u) + 'px ' + FONT;
+    const vs = val == null ? '—' : fmtSigned(val, dec);
+    c.font = big; const vw = c.measureText(vs).width;
+    c.font = small; const uw = c.measureText(CFG.dispUnit).width;
+    const peak = (isFinite(S.peak) ? 'peak ' + fmtSigned(S.peak * f, dec) : '');
+    const pw = c.measureText(peak).width;
+    const bw = Math.max(vw + uw + 30*u, pw + 28*u), bh = (peak ? 112 : 88) * u;
+    c.fillStyle = bg; rr(c, m, m, bw, bh, 8*u); c.fill();
+    c.fillStyle = '#fff'; c.textBaseline = 'alphabetic'; c.textAlign = 'left';
+    c.font = big; c.fillText(vs, m + 14*u, m + 70*u);
+    c.font = small; c.fillStyle = '#ffd23f'; c.fillText(CFG.dispUnit, m + 22*u + vw, m + 70*u);
+    if(peak){ c.fillStyle = 'rgba(255,255,255,.8)'; c.fillText(peak, m + 14*u, m + 100*u); }
+  }
+  // time / label / REC, top right
+  // Session time (MM:SS.s), optional label line, and a blinking red dot
+  // while recording (on/off about 0.67 s each).
+  {
+    const tt = hasData ? fmtTime(tDraw - S.sessionStart) : '--:--.-';
+    c.font = '600 ' + (24*u) + 'px ' + FONT;
+    const lines = [tt]; if(CFG.label) lines.push(CFG.label);
+    let bw = 0; for(const l of lines) bw = Math.max(bw, c.measureText(l).width);
+    const rec = S.recording, extra = rec ? 34*u : 0;              // extra = room for the REC dot
+    bw += 26*u + extra;
+    const bh = (16 + lines.length * 30) * u;
+    const x = w - m - bw;
+    c.fillStyle = bg; rr(c, x, m, bw, bh, 8*u); c.fill();
+    c.textBaseline = 'alphabetic'; c.textAlign = 'left'; c.fillStyle = '#fff';
+    lines.forEach((l, k) => { c.font = (k ? '500 ' : '600 ') + (24*u) + 'px ' + FONT; c.fillText(l, x + 13*u + extra, m + (32 + k*30) * u); });
+    if(rec && (Math.floor(now()*1.5) % 2 === 0)){ c.fillStyle = '#ff3b30'; c.beginPath(); c.arc(x + 24*u, m + 24*u, 9*u, 0, 7); c.fill(); }
+  }
+  if(CFG.showTrace){
+    // Scrolling trace across the bottom: the last CFG.win seconds up to tDraw.
+    // Fixed Y range if selected and valid (max > min), otherwise automatic
+    // with a minimum span of ~10 mmHg (1333 Pa).
+    const th = 190 * u, R = {x:m, y:h - m - th, w:w - 2*m, h:th};
+    const t1 = tDraw, t0 = t1 - CFG.win;
+    let yr;
+    if(CFG.yFixed && CFG.yMax > CFG.yMin) yr = {lo:CFG.yMin, hi:CFG.yMax};
+    else{ const e = visibleExtent(t0, t1); yr = autoRange(e.mn, e.mx, YR, 1333 * f, 0.12); }
+    c.fillStyle = bg; rr(c, R.x, R.y, R.w, R.h, 8*u); c.fill();
+    plotTrace(c, R, t0, t1, yr, {u, fs:15*u, radius:8*u, grid:'rgba(255,255,255,.16)', zero:'rgba(255,255,255,.55)',
+      text:'rgba(255,255,255,.8)', line:'#ffd23f', casing:'rgba(0,0,0,.55)', lw:2.6, marker:'#7fe3ff', dot:true});
+  }
+}
+// Background shown on the stage when no camera is running: a dark radial
+// gradient with a hint text.
+function drawStagePlaceholder(c, w, h){
+  const g = c.createRadialGradient(w/2, h*0.42, 10, w/2, h*0.42, h*0.6);
+  g.addColorStop(0, '#26343c'); g.addColorStop(1, '#0d1215');
+  c.fillStyle = g; c.fillRect(0, 0, w, h);
+  c.fillStyle = 'rgba(255,255,255,.35)'; c.font = (22*h/720) + 'px ' + FONT; c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.fillText('No camera — start the camera to see the otoscope image here', w/2, h*0.42);
+}
+// Render one frame of the composite canvas: the camera image (or the
+// placeholder) followed by the overlay.
+// When not recording, the canvas is resized to the camera's native
+// resolution (1280x960 without a camera). During a recording the size is
+// frozen, because MediaRecorder cannot handle the frame size changing.
+// Mirror/flip are done with a canvas transform, so they are also recorded.
+function drawComposite(){
+  const hasVid = video.readyState >= 2 && video.videoWidth > 0;      // readyState 2 = HAVE_CURRENT_DATA
+  if(!S.recording){
+    const tw = hasVid ? video.videoWidth : 1280, th = hasVid ? video.videoHeight : 960;
+    if(cv.width !== tw || cv.height !== th){ cv.width = tw; cv.height = th; }
+  }
+  const w = cv.width, h = cv.height;
+  if(hasVid){
+    ctx.save();
+    if(CFG.mirror || CFG.flipV){ ctx.translate(CFG.mirror ? w : 0, CFG.flipV ? h : 0); ctx.scale(CFG.mirror ? -1 : 1, CFG.flipV ? -1 : 1); }
+    ctx.drawImage(video, 0, 0, w, h);
+    ctx.restore();
+  }else drawStagePlaceholder(ctx, w, h);
+  drawOverlay(ctx, w, h, now() - CFG.delayS);
+}
+// Render the "Whole session" chart: everything from the first sample to the
+// newest one (at least 10 s wide), with recording intervals shaded.
+// The canvas's internal pixel size follows its CSS size times
+// devicePixelRatio, so it is sharp on high-DPI screens.
+function drawSession(){
+  const dpr = window.devicePixelRatio || 1;
+  const cw = Math.round(sessCv.clientWidth * dpr), ch = Math.round(sessCv.clientHeight * dpr);
+  if(sessCv.width !== cw || sessCv.height !== ch){ sessCv.width = cw; sessCv.height = ch; }
+  sctx.clearRect(0, 0, cw, ch);
+  const f = 1 / UNITS[CFG.dispUnit].f;
+  const n = S.tPc.length;
+  const t0 = n ? S.sessionStart : now(), t1 = n ? Math.max(S.tPc[n-1], t0 + 10) : t0 + 10;
+  let yr;
+  if(CFG.yFixed && CFG.yMax > CFG.yMin) yr = {lo:CFG.yMin, hi:CFG.yMax};
+  else{ const e = visibleExtent(t0, t1); yr = autoRange(e.mn, e.mx, YR2, 1333 * f, 0.2); }
+  plotTrace(sctx, {x:0, y:0, w:cw, h:ch}, t0, t1, yr, {u:dpr, fs:12*dpr, bg:'#fff', grid:'#e3e8eb', zero:'#8a98a3',
+    text:'#566670', line:'#0a6c74', lw:1.6, marker:'#b3541e', recs:true});
+}
+
+/* ---------- recording / export ---------- */
+// Local date-time stamp for file names, e.g. "20261115_143005".
+function stamp(){
+  const d = new Date(), p = x => String(x).padStart(2,'0');
+  return d.getFullYear() + p(d.getMonth()+1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+// Save a Blob as a download: create a temporary <a download> link, click it,
+// then remove it. The object URL is revoked after 15 s, long enough for the
+// browser to start the download.
+function download(blob, name){
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 15000);
+}
+// Start recording the composite canvas.
+// Uses the first supported format in the preference list: MP4/H.264 (High,
+// then Baseline profile) first because it plays everywhere, then WebM
+// VP9/VP8. Target bitrate 8 Mbit/s, 30 fps capture.
+// Data is delivered in 1-second chunks and kept IN MEMORY until stopRec();
+// the onstop handler joins them into one file and downloads it.
+function startRec(){
+  if(typeof MediaRecorder === 'undefined'){ msg('Recording is not supported in this browser.', 'err'); return; }
+  const mimes = ['video/mp4;codecs=avc1.640028','video/mp4;codecs=avc1.42E01E','video/mp4','video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'];
+  const mime = mimes.find(m => MediaRecorder.isTypeSupported(m)) || '';
+  try{
+    const stream = cv.captureStream(30);
+    S.rec = new MediaRecorder(stream, mime ? {mimeType:mime, videoBitsPerSecond:8e6} : {videoBitsPerSecond:8e6});
+  }catch(e){ msg('Could not start recording: ' + e.message, 'err'); return; }
+  S.recMime = S.rec.mimeType || mime; S.chunks = [];
+  S.rec.ondataavailable = e => { if(e.data && e.data.size) S.chunks.push(e.data); };
+  S.rec.onstop = () => {
+    const ext = /mp4/.test(S.recMime) ? 'mp4' : 'webm';
+    download(new Blob(S.chunks, {type:S.recMime}), 'ear_pressure_' + stamp() + '.' + ext);
+    S.chunks = []; msg('Video saved to your Downloads folder.', 'ok');
+  };
+  S.rec.start(1000);
+  // Record the interval (PC time) for the session chart and the CSV's recording_time_s column.
+  S.recording = true; S.recStartAbs = now(); S.recs.push({start:S.recStartAbs, end:null});
+}
+// Stop recording. The file is downloaded asynchronously by rec.onstop.
+function stopRec(){
+  if(!S.recording) return;
+  S.recording = false; S.recs[S.recs.length - 1].end = now();
+  try{ S.rec.stop(); }catch(e){}
+}
+// Build the CSV text for all samples of the session.
+// The file starts with "# key<sep>value" metadata lines (app version, export
+// time, wall-clock session start, units, scale, zero offset, video delay,
+// label, counts), followed by the column header and one row per sample.
+// Columns:
+//   time_s           : seconds since the first sample (PC time base)
+//   device_ms        : device timestamp as received (empty if none)
+//   raw_Pa           : pressure in Pa before zero/scale
+//   pressure_Pa      : corrected pressure in Pa
+//   pressure_<unit>  : corrected pressure in the display unit
+//   recording_time_s : seconds since the start of the video recording that
+//                      contains this sample (empty outside recordings), so
+//                      rows can be matched to video frames
+//   marker           : marker label(s), quoted; several markers on the same
+//                      row are joined with " | "
+// Each marker is attached to the first sample AFTER the marker time (or the
+// last sample if there is none). The "se" format uses ';' as separator and a
+// decimal comma for Swedish Excel. A UTF-8 byte-order mark (\ufeff) is put
+// first so Excel detects the encoding; lines end with CRLF.
+function buildCSV(){
+  const unit = CFG.dispUnit, f = UNITS[unit].f, se = CFG.se, sep = se ? ';' : ',';
+  // Number formatter: fixed decimals, empty for NaN/Infinity, optional decimal comma.
+  const num = (v, d) => { if(!isFinite(v)) return ''; const s = v.toFixed(d); return se ? s.replace('.', ',') : s; };
+  // CSV text quoting: wrap in double quotes and double any embedded quotes.
+  const q = s => '"' + String(s).replace(/"/g, '""') + '"';
+  // Map: sample index -> marker text.
+  const mk = new Map();
+  for(const m of S.markers){
+    let k = idxAt(m.t) + 1; if(k > S.tPc.length - 1) k = S.tPc.length - 1; if(k < 0) continue;
+    mk.set(k, mk.has(k) ? mk.get(k) + ' | ' + m.label : m.label);
+  }
+  // ---- Metadata header ----
+  // A few "#"-prefixed key/value lines before the column header describe how
+  // the data was acquired. Key and value are separated by the same separator
+  // as the data, so Excel puts them in two columns. Most analysis tools can
+  // skip them (e.g. pandas: read_csv(..., comment='#'); MATLAB: 'CommentStyle','#').
+  // Zero offset and scale are the values in effect AT EXPORT; earlier changes
+  // during the session are not recorded (see REVIEW.md 1.4).
+  //
+  // Wall-clock time of a PC timestamp: performance.timeOrigin is the epoch
+  // time (ms) at which performance.now() was 0, so origin + t*1000 is an
+  // absolute time.
+  const wall = t => new Date(performance.timeOrigin + t * 1000);
+  // Local date-time with UTC offset, e.g. "2026-11-15 14:30:05.123 +01:00".
+  const fmtWall = d => {
+    const p = (x, n = 2) => String(x).padStart(n, '0'), o = -d.getTimezoneOffset();
+    return d.getFullYear() + '-' + p(d.getMonth()+1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' +
+           p(d.getSeconds()) + '.' + p(d.getMilliseconds(), 3) + ' ' + (o < 0 ? '-' : '+') + p(Math.floor(Math.abs(o) / 60)) + ':' + p(Math.abs(o) % 60);
+  };
+  const n = S.tPc.length, dur = n ? S.tPc[n-1] - S.sessionStart : 0;
+  const meta = [
+    ['app', 'Ear equalization ' + VERSION],
+    ['exported', fmtWall(new Date())],
+    ['session_start', fmtWall(wall(S.sessionStart))],                 // wall-clock time of time_s = 0
+    ['duration_s', num(dur, 1)],
+    ['samples', n],
+    ['mean_rate_Hz', num(dur > 0 ? (n - 1) / dur : NaN, 1)],
+    ['sensor_unit', CFG.inUnit],
+    ['display_unit', unit],
+    ['scale_factor', num(CFG.scale, 6)],
+    ['zero_offset_Pa', num(S.zeroPa, 2)],
+    ['video_delay_ms', Math.round(CFG.delayS * 1000)],
+    ['label', q(CFG.label)],
+    ['markers', S.markers.length],
+    ['recordings', S.recs.length]
+  ];
+  const lines = meta.map(([k, v]) => '# ' + k + sep + v);
+  // ---- Column header ----
+  lines.push(['time_s','device_ms','raw_Pa','pressure_Pa','pressure_' + unit,'recording_time_s','marker'].join(sep));
+  // r = index of the recording interval that may contain the current sample.
+  // Samples and intervals are both in time order, so one forward pass is enough.
+  let r = 0;
+  for(let i = 0; i < S.tPc.length; i++){
+    const t = S.tPc[i];
+    while(r < S.recs.length && S.recs[r].end != null && t > S.recs[r].end) r++;
+    const inRec = r < S.recs.length && t >= S.recs[r].start;
+    lines.push([
+      num(t - S.sessionStart, 4), num(S.tDev[i], 3), num(S.raw[i], 2), num(S.corr[i], 2), num(S.corr[i] / f, 3),
+      inRec ? num(t - S.recs[r].start, 4) : '', mk.has(i) ? q(mk.get(i)) : ''
+    ].join(sep));
+  }
+  return '\ufeff' + lines.join('\r\n') + '\r\n';
+}
+// "Save CSV" button: download the CSV and clear the unsaved-data flag.
+function saveCSV(){
+  if(!S.tPc.length) return;
+  download(new Blob([buildCSV()], {type:'text/csv;charset=utf-8'}), 'ear_pressure_' + stamp() + '.csv');
+  S.dirty = false; msg('CSV saved to your Downloads folder.', 'ok');
+}
+// "Clear data" button: delete all samples, markers and recording intervals
+// (not allowed while recording). Asks for confirmation if the data has not
+// been saved. The zero offset and settings are kept.
+function clearData(){
+  if(S.recording) return;
+  if(S.dirty && !confirm('Clear all recorded data? Save the CSV first if you need it.')) return;
+  S.tPc = []; S.tDev = []; S.raw = []; S.corr = []; S.markers = []; S.recs = [];
+  S.sessionStart = null; S.peak = -Infinity; S.min = Infinity; S.dirty = false; YR.init = YR2.init = false;
+  msg('Data cleared.');
+}
+
+/* ---------- UI refresh ---------- */
+// Set a status pill's class (ok/warn/off -> dot colour) and text.
+function setPill(id, txtId, cls, txt){ $(id).className = 'pill ' + cls; $(txtId).textContent = txt; }
+// Update all HTML (non-canvas) status elements. Called ~5 times per second
+// from the main loop, which is often enough for numbers and much cheaper
+// than updating the DOM every frame.
+function refreshUI(){
+  const dec = UNITS[CFG.dispUnit].dec, f = 1 / UNITS[CFG.dispUnit].f, n = S.tPc.length;
+  // sensor pill
+  // "no data" if the port is open but nothing arrived for 1.5 s.
+  const age = now() - S.lastRx;
+  if(S.sim) setPill('pillSensor','pillSensorTxt','warn','simulated · ' + Math.round(S.rate) + ' Hz');
+  else if(S.serialOpen) age < 1.5 ? setPill('pillSensor','pillSensorTxt','ok','connected · ' + Math.round(S.rate) + ' Hz')
+                                   : setPill('pillSensor','pillSensorTxt','warn','connected · no data');
+  else setPill('pillSensor','pillSensorTxt','off','not connected');
+  $('btnSerial').textContent = S.serialOpen ? 'Disconnect sensor' : 'Connect sensor';
+  $('lastLine').textContent = S.lastLine || '—';
+  $('baud').disabled = S.serialOpen;                        // baud can only be changed before opening
+  // camera pill
+  // The camera label often ends with a USB id like "(1234:abcd)"; strip it.
+  if(S.stream) setPill('pillCam','pillCamTxt','ok', (S.camLabel.replace(/\s*\(.*\)\s*$/,'') || 'on') + (S.camInfo ? ' · ' + S.camInfo : ''));
+  else setPill('pillCam','pillCamTxt','off','off');
+  // numbers
+  // Readouts below the video show the LATEST data (no video delay), unlike the overlay.
+  const i = n - 1, fresh = i >= 0 && (now() - S.tPc[i]) < 1.0;
+  $('rdNow').textContent = fresh ? fmtSigned(avgAtIdx(i, CFG.smoothMs) * f, dec) : '—';
+  $('rdPeak').textContent = isFinite(S.peak) ? fmtSigned(S.peak * f, dec) : '—';
+  $('rdMin').textContent = isFinite(S.min) ? fmtSigned(S.min * f, dec) : '—';
+  $('zeroTxt').textContent = S.zeroPa.toFixed(1) + ' Pa';
+  $('btnCsv').disabled = n === 0;
+  $('btnClear').disabled = n === 0 || S.recording;
+  $('sessInfo').textContent = n ? n.toLocaleString() + ' samples · ' + fmtTime(S.tPc[n-1] - S.sessionStart) + ' · ' + S.markers.length + ' markers' : 'no data yet';
+  // recording button
+  const b = $('btnRec');
+  b.textContent = S.recording ? 'Stop recording' : 'Start recording'; b.classList.toggle('on', S.recording);
+  $('recTime').textContent = S.recording ? fmtTime(now() - S.recStartAbs) : '';
+  // One-time hint if the port has been open for 3 s without a single valid sample.
+  if(S.serialOpen && S.sinceOpen === 0 && now() - S.openedAt > 3 && !S.warned){
+    S.warned = true;
+    msg('Connected, but no numeric lines have arrived. Check the baud rate and that the firmware prints "ms,pressure".', 'err');
+  }
+}
+
+/* ---------- main loop ---------- */
+// requestAnimationFrame loop (normally 60 Hz, synced to the display):
+//   every frame : redraw the composite canvas (video + overlay)
+//   every 150 ms: redraw the session chart
+//   every 200 ms: refresh the HTML status elements
+// NOTE: browsers pause requestAnimationFrame while the tab is hidden or
+// minimised, so the composite canvas - and therefore a running recording -
+// freezes until the tab is visible again. Data reception continues.
+let lastSess = 0, lastUI = 0;
+function frame(ts){
+  drawComposite();
+  if(ts - lastSess > 150){ lastSess = ts; drawSession(); }
+  if(ts - lastUI > 200){ lastUI = ts; refreshUI(); }
+  requestAnimationFrame(frame);
+}
+
+/* ---------- wiring ---------- */
+// Page start-up: restore settings, fill version fields, attach all event
+// handlers and start the drawing loop.
+function init(){
+  loadSettings(); readCfg();
+  document.querySelectorAll('.ver').forEach(e => e.textContent = VERSION);
+  $('verDate').textContent = RELEASED;
+  // Version dialog: detect browser capabilities each time it is opened.
+  $('btnVersion').addEventListener('click', () => {
+    const yes = 'available', no = 'not available';
+    $('verSerial').textContent = 'serial' in navigator ? yes : no + ' (use Chrome or Edge)';
+    $('verCam').textContent = (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) ? yes : no;
+    let rec = no;
+    if(typeof MediaRecorder !== 'undefined'){
+      rec = MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.640028') || MediaRecorder.isTypeSupported('video/mp4') ? 'MP4' : 'WebM';
+    }
+    $('verRec').textContent = rec;
+    // Extract a short browser name + version from the user-agent string.
+    // Order matters: Edge's UA also contains "Chrome", and Chrome's also contains "Safari".
+    const m = navigator.userAgent.match(/(Edg|Chrome|Firefox|Safari)\/([\d.]+)/);
+    $('verUA').textContent = m ? (m[1] === 'Edg' ? 'Edge' : m[1]) + ' ' + m[2] : navigator.userAgent;
+    $('verDlg').showModal();
+  });
+  $('btnVerClose').addEventListener('click', () => $('verDlg').close());
+  if(!('serial' in navigator)) $('noSerial').hidden = false;
+
+  // Any change in the settings panel: re-read the config and save it.
+  // 'input' fires while typing/dragging, 'change' when a select or checkbox
+  // changes or a field is committed.
+  document.querySelectorAll('.side input, .side select').forEach(el => {
+    el.addEventListener('input', () => { readCfg(); saveSettings(); });
+    el.addEventListener('change', () => { readCfg(); saveSettings(); });
+  });
+  // A new display unit makes the old auto-range values meaningless -> reset them.
+  $('dispUnit').addEventListener('change', () => { YR.init = YR2.init = false; });
+  // Changing resolution or camera restarts a running camera.
+  $('res').addEventListener('change', () => { if(S.stream) startCamera(); });
+  $('camSel').addEventListener('change', () => { if(S.stream) startCamera(); });
+  $('simOn').addEventListener('change', e => e.target.checked ? startSim() : stopSim());
+
+  // Buttons
+  $('btnSerial').addEventListener('click', toggleSerial);
+  $('btnCam').addEventListener('click', () => S.stream ? stopCamera() : startCamera());
+  $('btnZero').addEventListener('click', zeroNow);
+  $('btnResetPeak').addEventListener('click', () => { S.peak = -Infinity; S.min = Infinity; });
+  $('btnRec').addEventListener('click', () => S.recording ? stopRec() : startRec());
+  // Snapshot = PNG of the composite canvas exactly as currently shown (video + overlay).
+  $('btnSnap').addEventListener('click', () => cv.toBlob(b => b && download(b, 'ear_pressure_' + stamp() + '.png'), 'image/png'));
+  $('btnCsv').addEventListener('click', saveCSV);
+  $('btnClear').addEventListener('click', clearData);
+  document.querySelectorAll('[data-mark]').forEach(b => b.addEventListener('click', () => addMarker(b.dataset.mark)));
+  $('btnMark').addEventListener('click', () => addMarker($('markNote').value.trim()));
+
+  // Keyboard shortcuts: M = add marker (with the note text), Z = zero now.
+  // Ignored while typing in a text field or using a dropdown, and when a
+  // modifier key is held (so Ctrl+Z etc. keep their normal meaning).
+  document.addEventListener('keydown', e => {
+    if(e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.target.tagName;
+    if(t === 'INPUT' && e.target.type === 'text' || t === 'SELECT' || t === 'TEXTAREA') return;
+    if(e.key === 'm' || e.key === 'M') addMarker($('markNote').value.trim());
+    if(e.key === 'z' || e.key === 'Z') zeroNow();
+  });
+  // Cameras plugged in or removed: refresh the Camera list (only once there is
+  // something meaningful to show, i.e. after the first camera start).
+  if(navigator.mediaDevices && navigator.mediaDevices.addEventListener)
+    navigator.mediaDevices.addEventListener('devicechange', () => { if(S.stream || $('camSel').options.length > 1) listCameras(); });
+  if('serial' in navigator) navigator.serial.addEventListener('disconnect', () => { /* read loop notices via port.readable */ });
+  // Ask the browser to show its "Leave site?" dialog when there is unsaved data or a recording in progress.
+  window.addEventListener('beforeunload', e => { if(S.dirty || S.recording){ e.preventDefault(); e.returnValue = ''; } });
+
+  requestAnimationFrame(frame);
+}
+init();
+})();
+</script>
+</body>
+</html>
