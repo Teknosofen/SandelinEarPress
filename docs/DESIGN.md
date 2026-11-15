@@ -9,7 +9,9 @@
 | Author | Teknosofen |
 
 Related documents: [README.md](../README.md) (quick start, wiring), [REVIEW.md](../REVIEW.md)
-(known weaknesses and planned improvements), `docs/User_Manual.docx` (operator manual).
+(known weaknesses and planned improvements), `docs/User_Manual.docx` (operator manual),
+`docs/DESIGN.docx` (readable narrative version of this document with diagrams),
+`docs/diagrams/` (diagrams as SVG and editable draw.io files).
 
 ---
 
@@ -40,21 +42,9 @@ It is a research / bench tool. It is not a certified medical device (see REVIEW.
 
 ## 2. System overview
 
-```
- ┌───────────────┐  tube   ┌──────────────┐  I2C   ┌──────────────────┐  USB (CDC serial)
- │ Nasal olive   │────────▶│ Pressure     │───────▶│ XIAO ESP32C3     │──────────────┐
- │ (+ filter)    │         │ sensor       │        │ firmware 1.0.0   │              │
- └───────────────┘         └──────────────┘        └──────────────────┘              ▼
-                                                                         ┌────────────────────────┐
- ┌───────────────┐  USB (UVC video)                                      │ PC: Chrome / Edge      │
- │ Welch Allyn   │──────────────────────────────────────────────────────▶│ ear_pressure_recorder  │
- │ otoscope cam  │                                                       │ .html (Web Serial,     │
- └───────────────┘                                                       │ getUserMedia, Canvas,  │
-                                                                         │ MediaRecorder)         │
-                                                                         └───────────┬────────────┘
-                                                                                     ▼
-                                                                Downloads: .mp4/.webm, .csv, .png
-```
+![System overview](diagrams/system-overview.svg)
+
+*Editable source: [diagrams/system-overview.drawio](diagrams/system-overview.drawio)*
 
 - The patient is coupled to the electronics **pneumatically only** (air in a tube). That gives
   inherent galvanic isolation between patient and PC.
@@ -88,6 +78,12 @@ therefore **cannot** report `mode=sensor`. That is the basis of requirement R7.
 ### 3.3 Sampling loop
 
 `loop()` is a non-blocking, fixed-rate scheduler (no `delay()`):
+
+![Firmware sampling loop](diagrams/firmware-loop.svg)
+
+*Editable source: [diagrams/firmware-loop.drawio](diagrams/firmware-loop.drawio)*
+
+In pseudo-code:
 
 ```
 every call:
@@ -186,6 +182,10 @@ desktop, from `file://` or any web server.
 | main loop / wiring | `frame` (requestAnimationFrame), `init` (event handlers) |
 
 ### 4.2 Data path
+
+![Web app data flow](diagrams/webapp-dataflow.svg)
+
+*Editable source: [diagrams/webapp-dataflow.drawio](diagrams/webapp-dataflow.drawio)*
 
 ```
 Web Serial bytes
