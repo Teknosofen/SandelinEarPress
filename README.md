@@ -19,7 +19,7 @@ web/ear_pressure_recorder.html   the PC side (open in Chrome or Edge)
 ## Documentation
 
 - [docs/User_Manual.docx](docs/User_Manual.docx) – operator manual (setup, recording a session, settings, troubleshooting)
-- [docs/User_Guide_Slides.pptx](docs/User_Guide_Slides.pptx) – short slide guide with screenshots: hardware, USB driver, each part of the control panel
+- [docs/User_Guide_Slides.pptx](docs/User_Guide_Slides.pptx) – short slide guide with screenshots: hardware, USB driver, each part of the control panel (rebuild with [tools/slides/](tools/slides/))
 - [docs/DESIGN.docx](docs/DESIGN.docx) – design description, readable narrative version with diagrams
 - [docs/DESIGN.md](docs/DESIGN.md) – design description, code-level reference (firmware, web app, serial protocol)
 - [docs/diagrams/](docs/diagrams/) – system overview, firmware loop and web-app data flow as SVG and editable draw.io files
