@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720" font-family="Arial, Helvetica, sans-serif">
+  <title>Arduino Nano + Honeywell SSCDRRN001PDAA5 – analog wiring (proposal)</title>
+  <rect width="100%" height="100%" fill="#FFFFFF"/>
+  <text x="20" y="38" font-size="20" font-weight="bold" fill="#0A6C74">Arduino Nano + Honeywell SSCDRRN001PDAA5 – analog wiring (proposal)</text>
+  <text x="20" y="60" font-size="13" fill="#566670">Top view, components up, USB at the bottom. Numbers = Nano physical pin numbers (1–30); match by the silkscreen labels.</text>
+
+  <!-- ================= Arduino Nano ================= -->
+  <rect x="310" y="130" width="180" height="460" rx="10" fill="#E8F1F8" stroke="#2F6A9A" stroke-width="2"/>
+  <text x="400" y="360" font-size="15" font-weight="bold" fill="#2F6A9A" text-anchor="middle" transform="rotate(-90 400 360)">ARDUINO NANO (ATmega328P, 5 V)</text>
+  <!-- USB connector + cable -->
+  <rect x="378" y="590" width="44" height="20" rx="3" fill="#C9D3D9" stroke="#566670" stroke-width="1.5"/>
+  <line x1="400" y1="610" x2="400" y2="650" stroke="#566670" stroke-width="3"/>
+  <text x="400" y="668" font-size="13" fill="#18222A" text-anchor="middle" font-weight="bold">USB → PC</text>
+  <text x="400" y="685" font-size="12" fill="#566670" text-anchor="middle">5 V power + serial (115200 baud)</text>
+
+  <!-- left column: pins 1..15 -->
+  <g font-size="11.5" fill="#18222A">
+    <g fill="#FFFFFF" stroke="#2F6A9A" stroke-width="1.5">
+      <circle cx="310" cy="160" r="5"/><circle cx="310" cy="188" r="5"/><circle cx="310" cy="216" r="5"/><circle cx="310" cy="244" r="5"/><circle cx="310" cy="272" r="5"/>
+      <circle cx="310" cy="300" r="5"/><circle cx="310" cy="328" r="5"/><circle cx="310" cy="356" r="5"/><circle cx="310" cy="384" r="5"/><circle cx="310" cy="412" r="5"/>
+      <circle cx="310" cy="440" r="5"/><circle cx="310" cy="468" r="5"/><circle cx="310" cy="496" r="5"/><circle cx="310" cy="524" r="5"/><circle cx="310" cy="552" r="5"/>
+    </g>
+    <g font-weight="bold" fill="#566670">
+      <text x="322" y="164">1</text><text x="322" y="192">2</text><text x="322" y="220">3</text><text x="322" y="248">4</text><text x="322" y="276">5</text>
+      <text x="322" y="304">6</text><text x="322" y="332">7</text><text x="322" y="360">8</text><text x="322" y="388">9</text><text x="322" y="416">10</text>
+      <text x="322" y="444">11</text><text x="322" y="472">12</text><text x="322" y="500">13</text><text x="322" y="528">14</text><text x="322" y="556">15</text>
+    </g>
+    <text x="344" y="164">D1/TX</text><text x="344" y="192">D0/RX</text><text x="344" y="220">RST</text><text x="344" y="248">GND</text><text x="344" y="276">D2</text>
+    <text x="344" y="304">D3</text><text x="344" y="332">D4</text><text x="344" y="360">D5</text><text x="344" y="388">D6</text><text x="344" y="416">D7</text>
+    <text x="344" y="444">D8</text><text x="344" y="472">D9</text><text x="344" y="500">D10</text><text x="344" y="528">D11</text><text x="344" y="556">D12</text>
+  </g>
+
+  <!-- right column: pins 30 (top) .. 16 (bottom) -->
+  <g font-size="11.5" fill="#18222A" text-anchor="end">
+    <g fill="#FFFFFF" stroke="#2F6A9A" stroke-width="1.5">
+      <circle cx="490" cy="160" r="5"/><circle cx="490" cy="216" r="5"/>
+      <circle cx="490" cy="272" r="5"/><circle cx="490" cy="300" r="5"/><circle cx="490" cy="328" r="5"/><circle cx="490" cy="356" r="5"/><circle cx="490" cy="384" r="5"/>
+      <circle cx="490" cy="412" r="5"/><circle cx="490" cy="440" r="5"/><circle cx="490" cy="496" r="5"/><circle cx="490" cy="524" r="5"/><circle cx="490" cy="552" r="5"/>
+    </g>
+    <!-- used pins, highlighted -->
+    <circle cx="490" cy="188" r="6" fill="#18222A" stroke="#18222A" stroke-width="1.5"/>
+    <circle cx="490" cy="244" r="6" fill="#C92D25" stroke="#C92D25" stroke-width="1.5"/>
+    <circle cx="490" cy="468" r="6" fill="#0A6C74" stroke="#0A6C74" stroke-width="1.5"/>
+    <g font-weight="bold" fill="#566670">
+      <text x="478" y="164">30</text><text x="478" y="220">28</text>
+      <text x="478" y="276">26</text><text x="478" y="304">25</text><text x="478" y="332">24</text><text x="478" y="360">23</text><text x="478" y="388">22</text>
+      <text x="478" y="416">21</text><text x="478" y="444">20</text><text x="478" y="500">18</text><text x="478" y="528">17</text><text x="478" y="556">16</text>
+    </g>
+    <g font-weight="bold">
+      <text x="478" y="192" fill="#18222A">29</text><text x="478" y="248" fill="#C92D25">27</text><text x="478" y="472" fill="#0A6C74">19</text>
+    </g>
+    <text x="456" y="164">VIN</text><text x="456" y="192" font-weight="bold">GND</text><text x="456" y="220">RST</text>
+    <text x="456" y="248" font-weight="bold" fill="#C92D25">+5V</text>
+    <text x="456" y="276">A7</text><text x="456" y="304">A6</text><text x="456" y="332">A5</text><text x="456" y="360">A4</text><text x="456" y="388">A3</text>
+    <text x="456" y="416">A2</text><text x="456" y="444">A1</text>
+    <text x="456" y="472" font-weight="bold" fill="#0A6C74">A0</text>
+    <text x="456" y="500">AREF</text><text x="456" y="528">3V3</text><text x="456" y="556">D13</text>
+  </g>
+  <!-- AREF: no connection marker -->
+  <g stroke="#9AA7B0" stroke-width="1.8"><line x1="497" y1="489" x2="511" y2="503"/><line x1="511" y1="489" x2="497" y2="503"/></g>
+
+  <!-- ================= wiring ================= -->
+  <!-- GND from pin 29 -->
+  <polyline points="490,188 530,188 530,204" fill="none" stroke="#18222A" stroke-width="2.2"/>
+  <g stroke="#18222A" stroke-width="2"><line x1="518" y1="204" x2="542" y2="204"/><line x1="522" y1="209" x2="538" y2="209"/><line x1="526" y1="214" x2="534" y2="214"/></g>
+  <text x="548" y="196" font-size="12" fill="#18222A">GND</text>
+
+  <!-- +5V from pin 27 to sensor pin 2 -->
+  <polyline points="490,244 800,244 800,290 820,290" fill="none" stroke="#C92D25" stroke-width="2.2"/>
+  <text x="560" y="236" font-size="12" font-weight="bold" fill="#C92D25">+5 V</text>
+  <!-- C3 bulk (optional) -->
+  <circle cx="620" cy="244" r="3.5" fill="#C92D25"/>
+  <line x1="620" y1="244" x2="620" y2="262" stroke="#C92D25" stroke-width="2"/>
+  <g stroke="#18222A" stroke-width="2.4"><line x1="608" y1="262" x2="632" y2="262"/><line x1="608" y1="270" x2="632" y2="270"/></g>
+  <line x1="620" y1="270" x2="620" y2="284" stroke="#18222A" stroke-width="2"/>
+  <g stroke="#18222A" stroke-width="2"><line x1="608" y1="284" x2="632" y2="284"/><line x1="612" y1="289" x2="628" y2="289"/><line x1="616" y1="294" x2="624" y2="294"/></g>
+  <text x="638" y="264" font-size="12" fill="#18222A">C3 10 µF</text>
+  <text x="638" y="279" font-size="11" fill="#566670">(optional)</text>
+  <!-- C1 decoupling at the sensor -->
+  <circle cx="740" cy="244" r="3.5" fill="#C92D25"/>
+  <line x1="740" y1="244" x2="740" y2="262" stroke="#C92D25" stroke-width="2"/>
+  <g stroke="#18222A" stroke-width="2.4"><line x1="728" y1="262" x2="752" y2="262"/><line x1="728" y1="270" x2="752" y2="270"/></g>
+  <line x1="740" y1="270" x2="740" y2="284" stroke="#18222A" stroke-width="2"/>
+  <g stroke="#18222A" stroke-width="2"><line x1="728" y1="284" x2="752" y2="284"/><line x1="732" y1="289" x2="748" y2="289"/><line x1="736" y1="294" x2="744" y2="294"/></g>
+  <text x="680" y="314" font-size="12" fill="#18222A">C1 100 nF</text>
+
+  <!-- Vout: sensor pin 3 -> R1 -> A0 (pin 19), C2 to GND -->
+  <polyline points="820,330 700,330 700,468 682,468" fill="none" stroke="#0A6C74" stroke-width="2.2"/>
+  <rect x="622" y="460" width="60" height="16" rx="2" fill="#FFFFFF" stroke="#0A6C74" stroke-width="2"/>
+  <text x="652" y="452" font-size="12" fill="#18222A" text-anchor="middle">R1 1 kΩ</text>
+  <line x1="622" y1="468" x2="490" y2="468" stroke="#0A6C74" stroke-width="2.2"/>
+  <circle cx="560" cy="468" r="3.5" fill="#0A6C74"/>
+  <line x1="560" y1="468" x2="560" y2="500" stroke="#0A6C74" stroke-width="2"/>
+  <g stroke="#18222A" stroke-width="2.4"><line x1="548" y1="500" x2="572" y2="500"/><line x1="548" y1="508" x2="572" y2="508"/></g>
+  <line x1="560" y1="508" x2="560" y2="522" stroke="#18222A" stroke-width="2"/>
+  <g stroke="#18222A" stroke-width="2"><line x1="548" y1="522" x2="572" y2="522"/><line x1="552" y1="527" x2="568" y2="527"/><line x1="556" y1="532" x2="564" y2="532"/></g>
+  <text x="578" y="508" font-size="12" fill="#18222A">C2 1 µF</text>
+  <text x="712" y="404" font-size="12" font-weight="bold" fill="#0A6C74">Vout</text>
+  <text x="712" y="419" font-size="11" fill="#566670">0.5–4.5 V</text>
+
+  <!-- sensor GND (pin 4) -->
+  <polyline points="820,370 790,370 790,388" fill="none" stroke="#18222A" stroke-width="2.2"/>
+  <g stroke="#18222A" stroke-width="2"><line x1="778" y1="388" x2="802" y2="388"/><line x1="782" y1="393" x2="798" y2="393"/><line x1="786" y1="398" x2="794" y2="398"/></g>
+
+  <!-- ================= Sensor (DIP) ================= -->
+  <rect x="820" y="230" width="120" height="160" rx="6" fill="#DCEDEF" stroke="#0A6C74" stroke-width="2"/>
+  <path d="M870,230 a10,10 0 0 0 20,0" fill="#FFFFFF" stroke="#0A6C74" stroke-width="1.5"/>
+  <g font-size="11.5" fill="#18222A">
+    <text x="828" y="254">1 NC</text>
+    <text x="828" y="294" font-weight="bold" fill="#C92D25">2 Vs</text>
+    <text x="828" y="334" font-weight="bold" fill="#0A6C74">3 Vout</text>
+    <text x="828" y="374" font-weight="bold">4 GND</text>
+    <g text-anchor="end" fill="#566670"><text x="932" y="254">NC 8</text><text x="932" y="294">NC 7</text><text x="932" y="334">NC 6</text><text x="932" y="374">NC 5</text></g>
+  </g>
+  <g stroke="#566670" stroke-width="1.5">
+    <line x1="940" y1="250" x2="952" y2="250"/><line x1="940" y1="290" x2="952" y2="290"/><line x1="940" y1="330" x2="952" y2="330"/><line x1="940" y1="370" x2="952" y2="370"/>
+    <line x1="808" y1="250" x2="820" y2="250"/>
+  </g>
+  <text x="880" y="414" font-size="12.5" font-weight="bold" fill="#18222A" text-anchor="middle">Honeywell SSCDRRN001PDAA5</text>
+  <text x="880" y="430" font-size="11.5" fill="#566670" text-anchor="middle">±1 psi differential · analog · 5 V</text>
+
+  <!-- pressure ports (RR: dual radial barbs, same side) -->
+  <rect x="848" y="196" width="14" height="34" rx="2" fill="#C9D3D9" stroke="#566670" stroke-width="1.5"/>
+  <rect x="898" y="196" width="14" height="34" rx="2" fill="#C9D3D9" stroke="#566670" stroke-width="1.5"/>
+  <text x="844" y="216" font-size="11" font-weight="bold" fill="#18222A" text-anchor="end">P1</text>
+  <text x="916" y="216" font-size="11" font-weight="bold" fill="#18222A">P2</text>
+  <text x="922" y="186" font-size="11.5" fill="#566670">P2: open to room air</text>
+  <!-- tube to the patient -->
+  <polyline points="855,196 855,120 990,120" fill="none" stroke="#8A6A4A" stroke-width="5" stroke-linecap="round"/>
+  <rect x="990" y="104" width="56" height="32" rx="8" fill="#FFF6D6" stroke="#B08A00" stroke-width="1.8"/>
+  <text x="1018" y="124" font-size="11" font-weight="bold" fill="#18222A" text-anchor="middle">filter</text>
+  <line x1="1046" y1="120" x2="1090" y2="120" stroke="#8A6A4A" stroke-width="5" stroke-linecap="round"/>
+  <path d="M1090,110 L1120,104 Q1136,120 1120,136 L1090,130 Z" fill="#F6EEE6" stroke="#8A6A4A" stroke-width="1.8"/>
+  <text x="1110" y="158" font-size="11.5" fill="#18222A" text-anchor="middle">nasal olive</text>
+  <text x="1110" y="173" font-size="11" fill="#566670" text-anchor="middle">→ patient</text>
+  <text x="868" y="112" font-size="11.5" fill="#8A6A4A">tube with Nafion dryer</text>
+
+  <!-- ================= notes ================= -->
+  <rect x="820" y="458" width="365" height="245" rx="8" fill="#F7F9FA" stroke="#9AA7B0" stroke-width="1.2"/>
+  <g font-size="12" fill="#18222A">
+    <text x="834" y="480" font-weight="bold" fill="#0A6C74">Notes</text>
+    <text x="834" y="500">• Vout = 0.5 V (−1 psi) · 2.5 V (0) · 4.5 V (+1 psi)</text>
+    <text x="834" y="518">• ±1 psi = ±6.9 kPa ≈ ±52 mmHg</text>
+    <text x="834" y="536">• ADC reference = AVCC (default) → ratiometric:</text>
+    <text x="846" y="552">variations of the USB 5 V cancel out</text>
+    <text x="834" y="570">• 1 ADC step ≈ 17 Pa ≈ 0.13 mmHg; 64× averaging → ≈ 2 Pa</text>
+    <text x="834" y="588">• R1 + C2: anti-alias (τ = 1 ms), low-impedance ADC input</text>
+    <text x="834" y="606">• C1 as close to sensor pin 2 as possible</text>
+    <text x="834" y="624">• AREF (pin 18): leave unconnected</text>
+    <text x="834" y="642">• Nose pressure on P1; if the sign is reversed, swap tubes</text>
+    <text x="834" y="664" font-weight="bold" fill="#C92D25">• Check the sensor pinout in the Honeywell</text>
+    <text x="846" y="680" font-weight="bold" fill="#C92D25">datasheet before powering up</text>
+  </g>
+
+  <!-- legend -->
+  <g font-size="12" fill="#18222A">
+    <line x1="30" y1="620" x2="60" y2="620" stroke="#C92D25" stroke-width="3"/><text x="68" y="624">+5 V</text>
+    <line x1="30" y1="642" x2="60" y2="642" stroke="#18222A" stroke-width="3"/><text x="68" y="646">GND (all ⏚ symbols)</text>
+    <line x1="30" y1="664" x2="60" y2="664" stroke="#0A6C74" stroke-width="3"/><text x="68" y="668">Analog signal</text>
+    <line x1="30" y1="686" x2="60" y2="686" stroke="#8A6A4A" stroke-width="5"/><text x="68" y="690">Air tube</text>
+  </g>
+</svg>
