@@ -160,10 +160,12 @@ full = Image.open(P('sensor_full.png'))
 full.crop((0, 0, full.width, int(bottom_css * S))).save(P('sensor_overview.png'))
 sim = Image.open(P('simulate_full.png'))
 sim.crop((0, 0, sim.width, int(bottom_css * S))).save(P('simulate_overview.png'))
-# Status pills (top right of the page) with a 6 CSS px margin.
+# Status pills (top right of the page, ending with the credit text): 6 CSS px
+# margin left/top/bottom; on the right the crop runs to 8 CSS px from the page
+# edge, because the nowrap credit text extends past the measured pills box.
 pr = r['pills']
 full.crop((int((pr[0] - 6) * S), int((pr[1] - 6) * S),
-           int((pr[0] + pr[2] + 6) * S), int((pr[1] + pr[3] + 6) * S))).save(P('sensor_pills.png'))
+           full.width - int(8 * S), int((pr[1] + pr[3] + 6) * S))).save(P('sensor_pills.png'))
 
 # ---- 1. Title ---------------------------------------------------------------------------------
 s = prs.slides.add_slide(BLANK)

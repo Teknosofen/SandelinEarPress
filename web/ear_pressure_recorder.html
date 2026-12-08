@@ -82,9 +82,19 @@
   /* ---------- top header bar with title and status pills ---------- */
   .top{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center;justify-content:space-between;
        padding:16px 24px;border-bottom:1px solid var(--line);background:var(--panel)}
-  .top p{color:var(--muted);font-size:.9rem;margin-top:2px}
-  /* status "pills" (Sensor / Camera) - rounded badges with a coloured dot (<i>) */
-  .pills{display:flex;gap:10px;flex-wrap:wrap}
+  /* Header padding reduced from 16px to 12px top/bottom: the header is now a single row. */
+  .top{padding-top:12px;padding-bottom:12px}
+  /* Title and subtitle on one line, aligned on their text baseline so the
+     smaller subtitle sits level with the bottom of the title letters.
+     flex-wrap lets the subtitle drop below the title on narrow windows. */
+  .titleline{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 14px}
+  .top p{color:var(--muted);font-size:.9rem}
+  /* status "pills" (Sensor / Camera) - rounded badges with a coloured dot (<i>).
+     align-items:center keeps the pills, the Version button and the credit text
+     vertically centred against each other. */
+  .pills{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  /* The credit in the header gets a little extra room from the Version button. */
+  .pills .credit{margin-left:6px;white-space:nowrap}
   .pill{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid var(--line);
         border-radius:999px;font-size:.85rem;background:var(--paper)}
   .pill i{width:9px;height:9px;border-radius:50%;background:var(--off)}
@@ -193,17 +203,21 @@
      The pill classes and texts are updated by refreshUI() in the script.
      ===================================================================== -->
 <header class="top">
-  <div>
+  <!-- Left: title with the subtitle on the same line (saves vertical space;
+       the subtitle wraps below the title only on narrow windows). -->
+  <div class="titleline">
     <h1>Ear equalization</h1>
     <p>Nasal pressure during middle-ear equalization</p>
-    <p class="credit">Created by <b>Teknosofen</b></p>
   </div>
+  <!-- Right: status pills, Version info button and the credit, in one row. -->
   <div class="pills" aria-label="Connection status">
     <!-- Sensor status: "not connected" / "connected · NN Hz" / "connected · no data" / "simulated · NN Hz" -->
     <span class="pill off" id="pillSensor"><i></i><b>Sensor</b><span id="pillSensorTxt">not connected</span></span>
     <!-- Camera status: "off" or "<camera name> · <width>×<height>" -->
     <span class="pill off" id="pillCam"><i></i><b>Camera</b><span id="pillCamTxt">off</span></span>
     <button class="small" id="btnVersion">Version info</button>
+    <!-- Credit at the far right of the header row. -->
+    <span class="credit">Created by <b>Teknosofen</b></span>
   </div>
 </header>
 
