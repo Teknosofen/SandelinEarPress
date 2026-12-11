@@ -930,11 +930,21 @@ async function listCameras(){
   if([...sel.options].some(o => o.value === cur)) sel.value = cur;
 }
 // Guess which camera is the otoscope from its name. Returns its deviceId or
-// null. "usb video" matches the generic name many UVC devices report, so on
-// a laptop with a built-in webcam the external USB camera is preferred.
+// null. Two passes, so a sure match always beats a generic one:
+//   1. Welch Allyn specific names. The old Digital MacroView reports itself
+//      to Windows simply as "DMV" (Device Manager > Cameras). On Windows,
+//      Chrome/Edge append the USB vendor:product id to camera labels, e.g.
+//      "DMV (0770:1010)"; 0770 is Welch Allyn's USB vendor id, so "(0770:"
+//      catches any Welch Allyn camera whatever name it reports.
+//   2. "usb video": the generic name many UVC cameras report. Preferring it
+//      means that on a laptop the external USB camera wins over the built-in
+//      webcam (which usually has a brand name such as "HP Wide Vision").
 function pickPreferred(){
-  for(const o of $('camSel').options) if(o.value && /welch|allyn|macroview|otoscop|usb video/i.test(o.textContent)) return o.value;
-  return null;
+  const opts = [...$('camSel').options].filter(o => o.value);    // skip "Default camera"
+  const sure = opts.find(o => /welch|allyn|macroview|\bdmv\b|otoscop|\(0770:/i.test(o.textContent));
+  if(sure) return sure.value;
+  const generic = opts.find(o => /usb video/i.test(o.textContent));
+  return generic ? generic.value : null;
 }
 // Turn getUserMedia error names into user-friendly messages.
 function camError(e){
@@ -1588,6 +1598,15 @@ function init(){
   // something meaningful to show, i.e. after the first camera start).
   if(navigator.mediaDevices && navigator.mediaDevices.addEventListener)
     navigator.mediaDevices.addEventListener('devicechange', () => { if(S.stream || $('camSel').options.length > 1) listCameras(); });
+  // If camera permission was already granted on an earlier visit, the browser
+  // reveals the camera names straight away: fill the Camera list now, so the
+  // otoscope can be chosen before pressing Start camera. Without permission
+  // the labels are empty and the list is left as just "Default camera" (it is
+  // filled with real names after the first Start camera instead).
+  if(navigator.mediaDevices && navigator.mediaDevices.enumerateDevices)
+    navigator.mediaDevices.enumerateDevices()
+      .then(ds => { if(ds.some(d => d.kind === 'videoinput' && d.label)) listCameras(); })
+      .catch(() => { /* no camera access at all: nothing to list */ });
   if('serial' in navigator) navigator.serial.addEventListener('disconnect', () => { /* read loop notices via port.readable */ });
   // Ask the browser to show its "Leave site?" dialog when there is unsaved data or a recording in progress.
   window.addEventListener('beforeunload', e => { if(S.dirty || S.recording){ e.preventDefault(); e.returnValue = ''; } });
